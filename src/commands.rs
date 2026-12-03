@@ -1,4 +1,4 @@
-//! Non-interactive subcommands: `roles`, `swap` and `run`.
+//! Non-interactive subcommands: `roles`, `swap`, `detect` and `run`.
 
 use std::path::{Path, PathBuf};
 
@@ -6,6 +6,7 @@ use anyhow::{Context, Result, bail};
 use tokio::sync::mpsc;
 
 use crate::config::{ProviderId, Role, store};
+use crate::discovery::{self, Search};
 use crate::mods;
 use crate::orchestrator::{Event, Orchestrator, Report, TaskStatus};
 use crate::runtime::RuntimeManager;
@@ -67,6 +68,32 @@ pub async fn swap(global_path: &Path, role: Role, provider: ProviderId, model: &
     if let Some(note) = outcome.note {
         eprintln!("note: {note}");
     }
+    Ok(())
+}
+
+/// Lists the AI tools found on this machine and, with `apply`, enables the
+/// ones `cwsh` can use.
+pub async fn detect(global_path: &Path, apply: bool) -> Result<()> {
+    let runtime = runtime(global_path)?;
+    let config = runtime.config().await;
+    let found = discovery::detect(&Search::from_env()).await;
+    println!("{}", discovery::table(&found, &config));
+    if found.is_empty() {
+        return Ok(());
+    }
+
+    let plan = discovery::plan(&found, &config, &runtime.unavailable().await);
+    println!();
+    if !apply {
+        println!("{}", discovery::describe(&plan, false));
+        if !plan.is_empty() {
+            println!("\nRun `cwsh detect --apply` to do it.");
+        }
+        return Ok(());
+    }
+    discovery::write(global_path, &plan, &config.orchestrator.model)
+        .context("could not save the configuration")?;
+    println!("{}", discovery::describe(&plan, true));
     Ok(())
 }
 

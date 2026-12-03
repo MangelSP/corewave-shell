@@ -4,6 +4,7 @@
 mod cli;
 mod commands;
 mod config;
+mod discovery;
 mod extension;
 mod mods;
 mod orchestrator;
@@ -36,6 +37,7 @@ async fn main() -> Result<()> {
             provider,
             model,
         }) => commands::swap(&global_path, role, provider, &model).await,
+        Some(Command::Detect { apply }) => commands::detect(&global_path, apply).await,
         Some(Command::Run { goal, workspace }) => {
             commands::run(&global_path, &goal.join(" "), workspace).await
         }

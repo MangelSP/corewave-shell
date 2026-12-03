@@ -7,7 +7,7 @@ use ratatui::backend::TestBackend;
 use ratatui::crossterm::event::{Event, KeyCode, KeyEventKind};
 use ratatui::style::Color;
 
-use super::app::{App, Effect, Entry, Kind, Mode, Msg, Snapshot};
+use super::app::{App, DetectMode, Effect, Entry, Kind, Mode, Msg, Snapshot};
 use super::login::Submission;
 use super::testutil::{
     alt, app, context, ctrl, input_text, key, press, screen, send, snapshot, write,
@@ -1097,4 +1097,31 @@ fn the_orchestrator_problem_does_not_say_run_login_twice() {
     let disabled = "provider `claude_code` is disabled (enable it in the config)";
     let text = views::orchestrator_problem(ProviderId::ClaudeCode, disabled);
     assert!(text.contains("/model <provider> <model>"), "{text}");
+}
+
+#[test]
+fn detect_asks_the_runner_to_look_and_apply_asks_it_to_enable() {
+    let mut app = app();
+
+    assert_eq!(
+        send(&mut app, "/detect"),
+        vec![Effect::Detect(DetectMode::Show)]
+    );
+    assert_eq!(
+        send(&mut app, "/detect apply"),
+        vec![Effect::Detect(DetectMode::Apply)]
+    );
+}
+
+#[test]
+fn setup_is_needed_only_when_the_orchestrator_cannot_run() {
+    let mut app = app();
+    assert!(!app.needs_setup());
+
+    let mut snap = snapshot();
+    snap.unavailable
+        .insert(ProviderId::Anthropic, "no API key".into());
+    app.update(Msg::Snapshot(Box::new(snap)));
+
+    assert!(app.needs_setup());
 }

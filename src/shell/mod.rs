@@ -28,7 +28,7 @@ use std::time::Duration;
 use anyhow::{Context, Result, bail};
 use tokio::sync::mpsc;
 
-use app::{App, Msg, ShellContext};
+use app::{App, DetectMode, Effect, Msg, ShellContext};
 use runner::Runner;
 
 use crate::config::store::{self, Loaded};
@@ -98,6 +98,9 @@ async fn event_loop(mut app: App, runtime: RuntimeManager, ctx: ShellContext) ->
     let (mut terminal, _restore) = term::enter().context("could not set up the terminal")?;
     let _reader = term::Reader::spawn(sender.clone());
     let mut runner = Runner::new(runtime, ctx, sender);
+    if app.needs_setup() {
+        runner.execute(Effect::Detect(DetectMode::Hint));
+    }
 
     let mut ticker = tokio::time::interval(TICK);
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);

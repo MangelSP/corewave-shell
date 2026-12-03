@@ -6,10 +6,11 @@ use std::path::PathBuf;
 use tokio::sync::mpsc::{self, UnboundedSender};
 use tokio::task::JoinHandle;
 
-use super::app::{Effect, Msg, ShellContext, Snapshot};
+use super::app::{DetectMode, Effect, Msg, ShellContext, Snapshot};
 use super::login::Submission;
 use crate::config::store::{self, KeyUpdate};
 use crate::config::{Config, ConfigError, ProviderId};
+use crate::discovery::{self, Search};
 use crate::extension::Loaded;
 use crate::mods::{self, Mod};
 use crate::orchestrator::{Event, Orchestrator};
@@ -31,6 +32,8 @@ pub struct Runner {
     sender: UnboundedSender<Msg>,
     /// The goal or summary in progress, so Ctrl+C can stop it.
     task: Option<JoinHandle<()>>,
+    /// Where `/detect` looks for AI tools.
+    search: Search,
 }
 
 impl Runner {
@@ -40,7 +43,15 @@ impl Runner {
             ctx,
             sender,
             task: None,
+            search: Search::from_env(),
         }
+    }
+
+    /// Test seam: look somewhere other than this machine's `PATH`.
+    #[cfg(test)]
+    fn with_search(mut self, search: Search) -> Self {
+        self.search = search;
+        self
     }
 
     pub fn execute(&mut self, effect: Effect) {
@@ -162,6 +173,9 @@ impl Runner {
             }
             Effect::ToggleMod(name) => {
                 tokio::spawn(toggle_mod(runtime, sender, name));
+            }
+            Effect::Detect(mode) => {
+                tokio::spawn(detect(runtime, ctx, sender, self.search.clone(), mode));
             }
         }
     }
@@ -326,6 +340,83 @@ fn tail(text: &str, max: usize) -> String {
         .split_once('\n')
         .map_or(kept.as_str(), |(_, rest)| rest);
     format!("[the earliest part was left out]\n{kept}")
+}
+
+/// `/detect`: look for installed AI tools, and with `Apply` enable them.
+async fn detect(
+    runtime: RuntimeManager,
+    ctx: ShellContext,
+    sender: UnboundedSender<Msg>,
+    search: Search,
+    mode: DetectMode,
+) {
+    let found = discovery::detect(&search).await;
+    let config = runtime.config().await;
+    let plan = discovery::plan(&found, &config, &runtime.unavailable().await);
+
+    match mode {
+        DetectMode::Hint => {
+            if let Some(text) = discovery::hint(&found) {
+                send(&sender, Msg::Info(text));
+            }
+        }
+        DetectMode::Show => {
+            let mut text = discovery::table(&found, &config);
+            if !found.is_empty() {
+                text.push_str("\n\n");
+                text.push_str(&discovery::describe(&plan, false));
+                if !plan.is_empty() {
+                    text.push_str("\n/detect apply does it.");
+                }
+            }
+            send(&sender, Msg::Info(text));
+        }
+        DetectMode::Apply => {
+            if found.is_empty() || plan.is_empty() {
+                let text = if found.is_empty() {
+                    discovery::table(&found, &config)
+                } else {
+                    discovery::describe(&plan, true)
+                };
+                send(&sender, Msg::Info(text));
+                return;
+            }
+            let (path, saved, model) = (
+                ctx.global_path.clone(),
+                plan.clone(),
+                config.orchestrator.model.clone(),
+            );
+            let written =
+                tokio::task::spawn_blocking(move || discovery::write(&path, &saved, &model))
+                    .await
+                    .expect("the config writer panicked");
+            if let Err(error) = written {
+                send(&sender, Msg::Failure(format!("Could not save: {error}")));
+                return;
+            }
+            if let Err(error) = reload(&runtime, &ctx).await {
+                send(
+                    &sender,
+                    Msg::Failure(format!(
+                        "Saved, but the new config could not be applied: {error}"
+                    )),
+                );
+                return;
+            }
+            send(&sender, Msg::Info(discovery::describe(&plan, true)));
+            let orchestrator = runtime.orchestrator().await;
+            if let Some(reason) = runtime.unavailable().await.get(&orchestrator.provider) {
+                send(
+                    &sender,
+                    Msg::Failure(format!(
+                        "The orchestrator ({}) still cannot run: {reason}",
+                        orchestrator.provider
+                    )),
+                );
+            }
+        }
+    }
+    send_snapshot(&runtime, &sender).await;
 }
 
 async fn save_login(
@@ -688,5 +779,103 @@ mod tests {
         assert!(kept.starts_with("[the earliest part was left out]\n"));
         assert!(kept.ends_with("third line\n"));
         assert!(!kept.contains("first"));
+    }
+
+    #[cfg(unix)]
+    mod detect {
+        use std::os::unix::fs::PermissionsExt;
+
+        use super::*;
+
+        /// A tool directory with a signed-in `claude`, searched instead of
+        /// this machine's `PATH`.
+        fn with_claude(s: Setup) -> (Setup, tempfile::TempDir) {
+            let tools = tempfile::tempdir().unwrap();
+            let path = tools.path().join("claude");
+            fs::write(
+                &path,
+                "#!/bin/sh\ncase \"$1\" in --version) echo 2.1.333 ;; \
+                 auth) echo '{\"loggedIn\": true}' ;; esac\n",
+            )
+            .unwrap();
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+            let search = Search {
+                path: tools.path().as_os_str().to_owned(),
+                extra_dirs: Vec::new(),
+                timeout: Duration::from_secs(5),
+            };
+            let Setup {
+                runner,
+                receiver,
+                runtime,
+                anthropic,
+                dir,
+            } = s;
+            (
+                Setup {
+                    runner: runner.with_search(search),
+                    receiver,
+                    runtime,
+                    anthropic,
+                    dir,
+                },
+                tools,
+            )
+        }
+
+        #[tokio::test]
+        async fn the_hint_names_what_was_found() {
+            let (mut s, _tools) = with_claude(setup(&[], &[], &[]));
+
+            s.runner.execute(Effect::Detect(DetectMode::Hint));
+
+            let text = info(next(&mut s.receiver).await);
+            assert!(text.contains("Claude Code 2.1.333 (signed in)"), "{text}");
+        }
+
+        #[tokio::test]
+        async fn showing_lists_the_tool_and_what_apply_would_do() {
+            let (mut s, _tools) = with_claude(setup(&[], &[], &[]));
+
+            s.runner.execute(Effect::Detect(DetectMode::Show));
+
+            let text = info(next(&mut s.receiver).await);
+            assert!(text.contains("claude_code (disabled)"), "{text}");
+            assert!(text.contains("Would enable claude_code"), "{text}");
+            assert!(text.contains("/detect apply"), "{text}");
+            // Showing changes nothing.
+            assert!(!s.runtime.config().await.providers[&ProviderId::ClaudeCode].enabled);
+            assert!(!s.dir.path().join("config.toml").exists());
+        }
+
+        #[tokio::test]
+        async fn applying_enables_it_and_saves_the_config() {
+            let (mut s, _tools) = with_claude(setup(&[], &[], &[]));
+
+            s.runner.execute(Effect::Detect(DetectMode::Apply));
+
+            let text = info(next(&mut s.receiver).await);
+            assert!(text.contains("Enabled claude_code"), "{text}");
+            assert!(s.runtime.config().await.providers[&ProviderId::ClaudeCode].enabled);
+            let saved = fs::read_to_string(s.dir.path().join("config.toml")).unwrap();
+            assert!(saved.contains("[providers.claude_code]"), "{saved}");
+        }
+
+        #[tokio::test]
+        async fn applying_when_nothing_is_installed_says_so_and_writes_nothing() {
+            let mut s = setup(&[], &[], &[]);
+            let empty = tempfile::tempdir().unwrap();
+            s.runner = s.runner.with_search(Search {
+                path: empty.path().as_os_str().to_owned(),
+                extra_dirs: Vec::new(),
+                timeout: Duration::from_secs(5),
+            });
+
+            s.runner.execute(Effect::Detect(DetectMode::Apply));
+
+            let text = info(next(&mut s.receiver).await);
+            assert!(text.starts_with("No known AI tools found"), "{text}");
+            assert!(!s.dir.path().join("config.toml").exists());
+        }
     }
 }

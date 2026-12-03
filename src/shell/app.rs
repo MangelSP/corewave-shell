@@ -16,7 +16,9 @@ use ratatui_textarea::TextArea;
 use super::conversation::Conversation;
 use super::editor::{self, ConfigEditor};
 use super::login::{self, LoginWizard, Submission};
-use super::slash::{self, Command, CommandInfo, ConfigAction, ModsAction, SkillsAction};
+use super::slash::{
+    self, Command, CommandInfo, ConfigAction, DetectAction, ModsAction, SkillsAction,
+};
 use super::views;
 use crate::commands::describe;
 use crate::config::{Config, ProviderId, Role};
@@ -150,6 +152,16 @@ pub enum Effect {
     },
     ListMods,
     ToggleMod(String),
+    Detect(DetectMode),
+}
+
+/// How much of the findings `Effect::Detect` reports, and whether it acts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DetectMode {
+    /// One line, shown on start when nothing can orchestrate yet.
+    Hint,
+    Show,
+    Apply,
 }
 
 pub struct App {
@@ -535,6 +547,12 @@ impl App {
         }
     }
 
+    /// True when nothing can orchestrate yet, so the shell should look for
+    /// tools that could.
+    pub fn needs_setup(&self) -> bool {
+        self.orchestrator_problem().is_some()
+    }
+
     /// The reason the orchestrator cannot be used, if it cannot.
     fn orchestrator_problem(&self) -> Option<String> {
         let provider = self.config.orchestrator.provider;
@@ -663,6 +681,10 @@ impl App {
             }
             Command::Mods(ModsAction::List) => vec![Effect::ListMods],
             Command::Mods(ModsAction::Toggle(name)) => vec![Effect::ToggleMod(name)],
+            Command::Detect(action) => vec![Effect::Detect(match action {
+                DetectAction::Show => DetectMode::Show,
+                DetectAction::Apply => DetectMode::Apply,
+            })],
             Command::Mcp => self.say(views::mcp(&self.config)),
             Command::Quit => {
                 self.should_quit = true;

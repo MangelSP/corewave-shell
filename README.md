@@ -32,6 +32,16 @@ They can also serve worker roles only if you opt in with
 
 ### No API key? Use the Claude login you already have
 
+Run `cwsh detect` (or `/detect` in the shell, which also hints at it on start
+when the orchestrator cannot run). It looks on `PATH` for `claude`, `junie`,
+`agy` (Antigravity), `gemini`, `codex` and `ollama`, asks each for its version
+and, for Claude Code, whether it is signed in. It never reads their credential
+files and never enables anything by itself: `cwsh detect --apply` (or
+`/detect apply`) enables the ones `cwsh` has an adapter for, and moves the
+orchestrator to Claude Code only if the current one cannot run. It does not
+reassign roles; it prints the `/swap` commands it suggests. Antigravity, Gemini
+CLI and Codex are listed but have no adapter yet.
+
 If `claude` (Claude Code) is installed and signed in, point the orchestrator at
 it. `cwsh` starts the official binary headless; it never reads Claude Code's
 credential files and does not pass `ANTHROPIC_*` variables.
@@ -67,6 +77,8 @@ cargo install --path .
 ## Quick start
 
 ```bash
+cwsh detect          # find the AI tools already installed here (claude, junie, ...)
+cwsh detect --apply  # enable the ones cwsh can use, with no API key needed
 cwsh config init     # write ~/.config/corewave-shell/config.toml
 cwsh config check    # validate it and show warnings
 cwsh config show     # print the effective config (API keys masked)
@@ -112,6 +124,7 @@ CLI subcommands available now:
 | `cwsh config init`      | Create the default config (`--force` to overwrite) |
 | `cwsh config check`     | Validate and report warnings                  |
 | `cwsh config show`      | Print the effective config, keys masked       |
+| `cwsh detect [--apply]` | List the AI tools installed here; `--apply` enables them and saves it |
 | `cwsh roles`            | Show provider, model and readiness per role   |
 | `cwsh swap <role> <provider> <model>` | Hot-swap a role and save it (comments in `config.toml` are kept) |
 | `cwsh run <goal>`       | Plan with Opus, run the tasks, validate       |
@@ -139,6 +152,7 @@ when its provider cannot run). Start with `/login` if nothing is connected yet.
 | `/login`                                    | Connect a provider: paste a key, or name the env var that holds it |
 | `/config`, `/config show`, `/config path`   | Where the config lives and its warnings / the config with keys masked |
 | `/config edit`                              | Edit `config.toml` in an embedded editor                 |
+| `/detect`, `/detect apply`                  | Find the AI tools installed here / enable the ones cwsh can use |
 | `/model`, `/model [provider] <name>`        | Show every role's model / change the orchestrator's (and its provider) |
 | `/swap <role> <provider> <model>`           | Hot-swap a role's subagent and save it                   |
 | `/clear`, `/compact`                        | Forget the conversation / have Opus summarize it         |
@@ -240,6 +254,7 @@ src/
   orchestrator/     Claude Opus planning, delegation and validation
   shell/            ratatui TUI: app state (no I/O), ui, runner, slash
                     commands, /login wizard, config editor
+  discovery.rs      finds the AI tools installed on this machine (`detect`)
   extension.rs      shared reader for skills and mods (frontmatter, limits)
   skills/, mods/    `/skills` prompt templates, `/mods` standing instructions
 ```

@@ -34,10 +34,17 @@ pub enum Command {
     Swap {
         /// coder, architect, blender_script, qa_tester or local_bg
         role: Role,
-        /// anthropic, deepseek, openai, gemini, junie or ollama
+        /// anthropic, deepseek, openai, gemini, junie, claude_code or ollama
         provider: ProviderId,
         /// Model name as the provider expects it (use `default` for junie)
         model: String,
+    },
+
+    /// Find the AI tools already installed here (Claude Code, Junie, ...)
+    Detect {
+        /// Enable what was found and save it to the config
+        #[arg(long)]
+        apply: bool,
     },
 
     /// Give Claude Opus a goal: it plans, delegates to the roles, and validates
