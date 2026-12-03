@@ -1,0 +1,419 @@
+//! The orchestrator: Claude Opus plans, delegates, validates.
+//!
+//! One [`Orchestrator::run`] is:
+//!
+//! 1. **Plan.** Opus splits the goal into tasks, each for one role.
+//! 2. **Execute.** Tasks run on the subagents currently assigned to their
+//!    roles, in parallel when independent. A task whose dependency failed is
+//!    skipped. The runtime enforces the concurrency limits.
+//! 3. **Validate.** Opus reviews the results. If it asks for changes, the
+//!    named tasks (and everything downstream) are redone once with its
+//!    feedback, then reviewed again.
+//!
+//! Opus is the only caller that is never delegated: planning and validation
+//! always go through `RuntimeManager::run_orchestrator`.
+
+mod plan;
+mod prompts;
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::PathBuf;
+
+use serde::de::DeserializeOwned;
+use thiserror::Error;
+use tokio::sync::mpsc::UnboundedSender;
+use tokio::task::JoinSet;
+
+pub use plan::{Plan, Task, Verdict};
+
+use crate::config::{Role, RoleAssignment};
+use crate::mods::Mod;
+use crate::providers::{CompletionRequest, Message};
+use crate::runtime::{RuntimeError, RuntimeManager};
+
+/// How many times the reviewer may send work back. Each round spends quota.
+pub const MAX_REVISIONS: u32 = 1;
+/// How many times a malformed JSON reply is sent back for repair.
+const MAX_REPAIRS: usize = 1;
+const PLAN_MAX_TOKENS: u32 = 4096;
+const REVIEW_MAX_TOKENS: u32 = 4096;
+
+#[derive(Debug, Error)]
+pub enum OrchestratorError {
+    #[error(transparent)]
+    Runtime(#[from] RuntimeError),
+
+    #[error("the orchestrator's {what} was not usable: {detail}")]
+    BadReply { what: &'static str, detail: String },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TaskStatus {
+    Done { output: String },
+    Failed { error: String },
+    Skipped { reason: String },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TaskOutcome {
+    pub task: Task,
+    /// Who served the task. `None` when it never reached a provider.
+    pub assignment: Option<RoleAssignment>,
+    pub status: TaskStatus,
+}
+
+/// Progress notifications, so a UI can show what is happening.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Event {
+    Planning,
+    Planned { tasks: usize },
+    TaskStarted { id: String, role: Role },
+    TaskFinished { id: String, success: bool },
+    Validating,
+    Revising { tasks: usize },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Report {
+    pub plan: Plan,
+    /// In plan order.
+    pub outcomes: Vec<TaskOutcome>,
+    /// `None` when Opus answered directly and there was nothing to review.
+    pub verdict: Option<Verdict>,
+    /// The reply for the user.
+    pub answer: String,
+    /// How many times work was sent back.
+    pub revisions: u32,
+}
+
+impl Report {
+    pub fn approved(&self) -> bool {
+        self.verdict.as_ref().is_none_or(|verdict| verdict.approved)
+    }
+}
+
+pub struct Orchestrator {
+    runtime: RuntimeManager,
+    events: Option<UnboundedSender<Event>>,
+    /// Enabled mods: standing instructions added to the prompts.
+    mods: Vec<Mod>,
+}
+
+impl Orchestrator {
+    pub fn new(runtime: RuntimeManager) -> Self {
+        Self {
+            runtime,
+            events: None,
+            mods: Vec::new(),
+        }
+    }
+
+    /// Adds standing instructions to the planner, the reviewer and the
+    /// subagents whose role each one applies to.
+    pub fn with_mods(mut self, mods: Vec<Mod>) -> Self {
+        self.mods = mods;
+        self
+    }
+
+    pub fn with_events(mut self, events: UnboundedSender<Event>) -> Self {
+        self.events = Some(events);
+        self
+    }
+
+    fn emit(&self, event: Event) {
+        if let Some(events) = &self.events {
+            // A closed receiver just means nobody is watching.
+            let _ = events.send(event);
+        }
+    }
+
+    pub async fn run(
+        &self,
+        goal: &str,
+        workspace: Option<PathBuf>,
+    ) -> Result<Report, OrchestratorError> {
+        self.emit(Event::Planning);
+        let all_mods: Vec<&Mod> = self.mods.iter().collect();
+        let planner = prompts::with_standing(prompts::PLANNER, &all_mods);
+        let reviewer = prompts::with_standing(prompts::REVIEWER, &all_mods);
+        let plan: Plan = self
+            .ask_json(
+                "plan",
+                &planner,
+                prompts::plan_request(goal),
+                PLAN_MAX_TOKENS,
+                Plan::validate,
+            )
+            .await?;
+        self.emit(Event::Planned {
+            tasks: plan.tasks.len(),
+        });
+
+        if plan.tasks.is_empty() {
+            let answer = plan.direct_answer.clone().unwrap_or_default();
+            return Ok(Report {
+                plan,
+                outcomes: Vec::new(),
+                verdict: None,
+                answer,
+                revisions: 0,
+            });
+        }
+
+        let everything: BTreeSet<String> = plan.tasks.iter().map(|t| t.id.clone()).collect();
+        let mut finished = self
+            .execute(
+                &plan,
+                BTreeMap::new(),
+                everything,
+                &BTreeMap::new(),
+                workspace.as_ref(),
+            )
+            .await;
+
+        let mut revisions = 0;
+        let verdict = loop {
+            self.emit(Event::Validating);
+            let verdict: Verdict = self
+                .ask_json(
+                    "review",
+                    &reviewer,
+                    prompts::review_request(goal, &plan, &finished),
+                    REVIEW_MAX_TOKENS,
+                    |_| Ok(()),
+                )
+                .await?;
+            if verdict.approved || revisions >= MAX_REVISIONS {
+                break verdict;
+            }
+
+            let redo = plan.with_dependents(&verdict.redo);
+            if redo.is_empty() {
+                // Not approved, but nothing nameable to redo.
+                break verdict;
+            }
+            revisions += 1;
+            self.emit(Event::Revising { tasks: redo.len() });
+
+            let rework: BTreeMap<String, String> = redo
+                .iter()
+                .map(|id| {
+                    let previous = match finished.get(id).map(|outcome| &outcome.status) {
+                        Some(TaskStatus::Done { output }) => Some(output.as_str()),
+                        _ => None,
+                    };
+                    (id.clone(), prompts::rework_note(&verdict, previous))
+                })
+                .collect();
+            finished = self
+                .execute(&plan, finished, redo, &rework, workspace.as_ref())
+                .await;
+        };
+
+        let outcomes: Vec<TaskOutcome> = plan
+            .tasks
+            .iter()
+            .filter_map(|task| finished.remove(&task.id))
+            .collect();
+        let answer = final_answer(&verdict, &outcomes);
+        Ok(Report {
+            plan,
+            outcomes,
+            verdict: Some(verdict),
+            answer,
+            revisions,
+        })
+    }
+
+    /// Asks Opus for a JSON object of type `T`. A reply that does not parse or
+    /// fails `check` is sent back once with the problem spelled out.
+    async fn ask_json<T: DeserializeOwned>(
+        &self,
+        what: &'static str,
+        system: &str,
+        user: String,
+        max_tokens: u32,
+        check: impl Fn(&T) -> Result<(), String>,
+    ) -> Result<T, OrchestratorError> {
+        let mut messages = vec![Message::user(user)];
+        let mut problem = String::new();
+        for attempt in 0..=MAX_REPAIRS {
+            let request = CompletionRequest::chat("", messages.clone())
+                .with_system(system)
+                .with_max_tokens(max_tokens);
+            let completion = self.runtime.run_orchestrator(request).await?;
+
+            match plan::parse_json::<T>(&completion.text).and_then(|value| {
+                check(&value)?;
+                Ok(value)
+            }) {
+                Ok(value) => return Ok(value),
+                Err(error) => {
+                    if attempt < MAX_REPAIRS {
+                        messages.push(Message::assistant(completion.text));
+                        messages.push(Message::user(prompts::repair_request(&error)));
+                    }
+                    problem = error;
+                }
+            }
+        }
+        Err(OrchestratorError::BadReply {
+            what,
+            detail: problem,
+        })
+    }
+
+    /// Runs the `pending` tasks as soon as their dependencies are done and
+    /// returns the outcomes of every task. `finished` carries the results of
+    /// tasks that are not being redone.
+    async fn execute(
+        &self,
+        plan: &Plan,
+        mut finished: BTreeMap<String, TaskOutcome>,
+        mut pending: BTreeSet<String>,
+        rework: &BTreeMap<String, String>,
+        workspace: Option<&PathBuf>,
+    ) -> BTreeMap<String, TaskOutcome> {
+        let mut started = BTreeSet::new();
+        let mut running = JoinSet::new();
+
+        loop {
+            let ready: Vec<&Task> = plan
+                .tasks
+                .iter()
+                .filter(|task| pending.contains(&task.id) && !started.contains(&task.id))
+                .filter(|task| {
+                    task.depends_on
+                        .iter()
+                        .all(|dep| finished.contains_key(dep) && !pending.contains(dep))
+                })
+                .collect();
+            let had_ready = !ready.is_empty();
+
+            for task in ready {
+                started.insert(task.id.clone());
+
+                let blocked_by = task
+                    .depends_on
+                    .iter()
+                    .find(|dep| !matches!(finished[dep.as_str()].status, TaskStatus::Done { .. }));
+                if let Some(dependency) = blocked_by {
+                    pending.remove(&task.id);
+                    finished.insert(
+                        task.id.clone(),
+                        TaskOutcome {
+                            task: task.clone(),
+                            assignment: None,
+                            status: TaskStatus::Skipped {
+                                reason: format!("dependency `{dependency}` did not finish"),
+                            },
+                        },
+                    );
+                    self.emit(Event::TaskFinished {
+                        id: task.id.clone(),
+                        success: false,
+                    });
+                    continue;
+                }
+
+                let upstream: Vec<(String, String)> = task
+                    .depends_on
+                    .iter()
+                    .filter_map(|dep| match &finished[dep.as_str()].status {
+                        TaskStatus::Done { output } => Some((dep.clone(), output.clone())),
+                        _ => None,
+                    })
+                    .collect();
+                self.emit(Event::TaskStarted {
+                    id: task.id.clone(),
+                    role: task.role,
+                });
+                let for_role: Vec<&Mod> = self
+                    .mods
+                    .iter()
+                    .filter(|item| item.applies_to(task.role))
+                    .collect();
+                running.spawn(run_task(
+                    self.runtime.clone(),
+                    task.clone(),
+                    prompts::worker_system(task.role, &for_role),
+                    upstream,
+                    rework.get(&task.id).cloned(),
+                    workspace.cloned(),
+                ));
+            }
+
+            if running.is_empty() {
+                if had_ready {
+                    // Everything that was ready got skipped; skipping may
+                    // have unblocked more tasks, so look again.
+                    continue;
+                }
+                break;
+            }
+            let outcome = running
+                .join_next()
+                .await
+                .expect("the set is not empty")
+                .expect("a task panicked");
+            self.emit(Event::TaskFinished {
+                id: outcome.task.id.clone(),
+                success: matches!(outcome.status, TaskStatus::Done { .. }),
+            });
+            pending.remove(&outcome.task.id);
+            finished.insert(outcome.task.id.clone(), outcome);
+        }
+        finished
+    }
+}
+
+async fn run_task(
+    runtime: RuntimeManager,
+    task: Task,
+    system: String,
+    upstream: Vec<(String, String)>,
+    rework: Option<String>,
+    workspace: Option<PathBuf>,
+) -> TaskOutcome {
+    let request = CompletionRequest::new(
+        "",
+        prompts::task_prompt(&task, &upstream, rework.as_deref()),
+    )
+    .with_system(system)
+    .with_workspace(workspace);
+
+    match runtime.run_role(task.role, request).await {
+        Ok(output) => TaskOutcome {
+            task,
+            assignment: Some(output.assignment),
+            status: TaskStatus::Done {
+                output: output.completion.text,
+            },
+        },
+        Err(error) => TaskOutcome {
+            task,
+            assignment: None,
+            status: TaskStatus::Failed {
+                error: error.to_string(),
+            },
+        },
+    }
+}
+
+/// Opus's synthesis when it wrote one, otherwise the raw results.
+fn final_answer(verdict: &Verdict, outcomes: &[TaskOutcome]) -> String {
+    if !verdict.answer.trim().is_empty() {
+        return verdict.answer.trim().to_owned();
+    }
+    outcomes
+        .iter()
+        .filter_map(|outcome| match &outcome.status {
+            TaskStatus::Done { output } => Some(format!("## {}\n{output}", outcome.task.id)),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("\n\n")
+}
+
+#[cfg(test)]
+mod tests;
