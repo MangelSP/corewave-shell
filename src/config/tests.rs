@@ -674,3 +674,30 @@ fn a_project_file_cannot_set_failover() {
 
     assert!(matches!(err, ConfigError::Parse { .. }), "{err}");
 }
+
+#[test]
+fn a_missing_key_is_only_warned_about_for_a_provider_that_is_used() {
+    let unused = parse_config("[orchestrator]\nprovider = \"claude_code\"\n", None).unwrap();
+    assert!(
+        !unused.warnings().iter().any(|w| w.contains("no API key")),
+        "{:?}",
+        unused.warnings()
+    );
+
+    let mut used = Config::default();
+    used.providers
+        .get_mut(&ProviderId::Deepseek)
+        .unwrap()
+        .enabled = true;
+    used.providers
+        .get_mut(&ProviderId::Deepseek)
+        .unwrap()
+        .api_key_env = Some("CWSH_TEST_SURELY_UNSET_VARIABLE".to_owned());
+    assert!(
+        used.warnings()
+            .iter()
+            .any(|w| w.contains("providers.deepseek") && w.contains("no API key")),
+        "{:?}",
+        used.warnings()
+    );
+}

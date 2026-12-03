@@ -536,7 +536,11 @@ impl Config {
         }
 
         for (id, provider) in &self.providers {
-            if provider.enabled && id.uses_api_key() && provider.resolve_api_key().is_none() {
+            if provider.enabled
+                && id.uses_api_key()
+                && provider.resolve_api_key().is_none()
+                && self.is_in_use(*id)
+            {
                 warnings.push(format!(
                     "providers.{id} is enabled but no API key was found (run /login or set the env var)"
                 ));
@@ -575,6 +579,20 @@ impl Config {
         }
 
         warnings
+    }
+
+    /// Whether anything is pointed at `provider`: the orchestrator, a role or a
+    /// failover entry. A provider nothing uses (Anthropic, once the
+    /// orchestrator runs on Claude Code) is not worth a missing-key warning.
+    fn is_in_use(&self, provider: ProviderId) -> bool {
+        self.orchestrator.provider == provider
+            || self.roles.values().any(|role| role.provider == provider)
+            || self
+                .failover
+                .chains
+                .values()
+                .flatten()
+                .any(|entry| entry.provider == provider)
     }
 
     /// A copy that is safe to print: inline API keys are masked.
