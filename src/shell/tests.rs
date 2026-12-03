@@ -419,10 +419,10 @@ fn a_bad_swap_says_what_is_wrong_and_changes_nothing() {
 }
 
 #[test]
-fn model_shows_the_table_or_changes_the_orchestrator() {
+fn model_with_a_name_changes_the_orchestrator_and_list_shows_the_table() {
     let mut app = app();
 
-    send(&mut app, "/model");
+    send(&mut app, "/model list");
     assert!(last(&app).text.contains("orchestrator"));
     assert!(last(&app).text.contains("deepseek-chat"));
 
@@ -434,6 +434,124 @@ fn model_shows_the_table_or_changes_the_orchestrator() {
             model: "claude-opus-5-6".into()
         }]
     );
+    assert!(
+        matches!(app.mode, Mode::Chat),
+        "a name never opens the picker"
+    );
+}
+
+// --- the /model picker ------------------------------------------------------
+
+fn tap(app: &mut App, codes: &[KeyCode]) -> Vec<Effect> {
+    let mut effects = Vec::new();
+    for code in codes {
+        effects.extend(app.update(Msg::Term(Event::Key(key(*code)))));
+    }
+    effects
+}
+
+#[test]
+fn model_alone_opens_the_picker_instead_of_printing_a_table() {
+    let mut app = app();
+
+    let effects = send(&mut app, "/model");
+
+    assert!(effects.is_empty());
+    assert!(matches!(app.mode, Mode::ModelPicker(_)));
+}
+
+#[test]
+fn picking_a_provider_and_model_for_a_role_hot_swaps_it() {
+    let mut app = app();
+    send(&mut app, "/model");
+    // coder (row 1) -> provider list opens on its current one, deepseek;
+    // go to the next one (openai is not ready in the test snapshot? use deepseek).
+    let effects = tap(
+        &mut app,
+        &[
+            KeyCode::Down,  // coder
+            KeyCode::Enter, // provider list
+            KeyCode::Enter, // deepseek, kept
+            KeyCode::Down,  // deepseek-reasoner
+            KeyCode::Enter,
+        ],
+    );
+
+    assert_eq!(
+        effects,
+        vec![Effect::Swap {
+            role: Role::Coder,
+            provider: ProviderId::Deepseek,
+            model: "deepseek-reasoner".into()
+        }]
+    );
+    assert!(matches!(app.mode, Mode::Chat));
+}
+
+#[test]
+fn picking_the_orchestrator_sets_provider_and_model() {
+    let mut app = app();
+    send(&mut app, "/model");
+
+    let effects = tap(
+        &mut app,
+        &[
+            KeyCode::Enter, // orchestrator
+            KeyCode::Enter, // anthropic, kept
+            KeyCode::Down,  // claude-sonnet-5-5
+            KeyCode::Enter,
+        ],
+    );
+
+    assert_eq!(
+        effects,
+        vec![Effect::SetOrchestrator {
+            provider: Some(ProviderId::Anthropic),
+            model: "claude-sonnet-5-5".into()
+        }]
+    );
+}
+
+#[test]
+fn choosing_what_is_already_set_changes_nothing() {
+    let mut app = app();
+    send(&mut app, "/model");
+
+    let effects = tap(&mut app, &[KeyCode::Enter, KeyCode::Enter, KeyCode::Enter]);
+
+    assert!(effects.is_empty());
+    assert!(
+        last(&app).text.contains("nothing changed"),
+        "{}",
+        last(&app).text
+    );
+    assert!(matches!(app.mode, Mode::Chat));
+}
+
+#[test]
+fn escape_and_ctrl_c_leave_the_picker_without_changing_anything() {
+    let mut app = app();
+    send(&mut app, "/model");
+    assert!(tap(&mut app, &[KeyCode::Esc]).is_empty());
+    assert!(matches!(app.mode, Mode::Chat));
+    assert!(last(&app).text.contains("Nothing changed"));
+
+    send(&mut app, "/model");
+    app.update(Msg::Term(Event::Key(ctrl('c'))));
+    assert!(matches!(app.mode, Mode::Chat));
+}
+
+#[test]
+fn the_picker_is_drawn_with_who_serves_each_target() {
+    let mut app = app();
+    send(&mut app, "/model");
+
+    let text = screen(&mut app, 100, 24);
+
+    assert!(text.contains("What do you want to change?"), "{text}");
+    assert!(text.contains("orchestrator"), "{text}");
+    assert!(text.contains("anthropic/claude-opus-5-5"), "{text}");
+    assert!(text.contains("coder"), "{text}");
 }
 
 #[test]

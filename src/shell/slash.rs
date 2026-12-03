@@ -34,8 +34,8 @@ pub const COMMANDS: &[CommandInfo] = &[
     ),
     info(
         "model",
-        "/model [provider] [name]",
-        "Show the models in use, or set the orchestrator's model (and provider)",
+        "/model [list | [provider] <name>]",
+        "Pick a provider and model with the keyboard; or `list`, or name them to set the orchestrator",
     ),
     info(
         "swap",
@@ -119,7 +119,10 @@ pub enum Command {
     Help,
     Login,
     Config(ConfigAction),
+    /// No arguments: open the picker.
     Model(Option<ModelChange>),
+    /// `/model list`: the table of who serves what.
+    ModelList,
     Swap {
         role: Role,
         provider: ProviderId,
@@ -204,6 +207,7 @@ pub fn parse(line: &str) -> Result<Command, ParseError> {
         },
         "model" => match args.as_slice() {
             [] => Ok(Command::Model(None)),
+            ["list"] => Ok(Command::ModelList),
             [model] => Ok(Command::Model(Some(ModelChange {
                 provider: None,
                 model: (*model).to_owned(),
@@ -355,6 +359,11 @@ mod tests {
             })))
         );
         assert!(matches!(parse("/model a b c"), Err(ParseError::Usage(_))));
+    }
+
+    #[test]
+    fn model_list_shows_the_table() {
+        assert_eq!(parse("/model list"), Ok(Command::ModelList));
     }
 
     #[test]

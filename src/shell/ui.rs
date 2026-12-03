@@ -11,6 +11,7 @@ use unicode_width::UnicodeWidthStr;
 use super::app::{App, Entry, Kind, Mode};
 use super::editor::ConfigEditor;
 use super::login::{LoginWizard, Method, Step};
+use super::picker::{self, ModelPicker, ModelRow};
 use super::slash::CommandInfo;
 use super::text::{approx_tokens, truncate, wrap};
 use crate::config::Role;
@@ -33,6 +34,7 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     match &app.mode {
         Mode::Chat => draw_chat(frame, app, body),
         Mode::Login(wizard) => draw_login(frame, wizard, body),
+        Mode::ModelPicker(picker) => draw_picker(frame, picker, body),
         Mode::Editor(editor) => draw_editor(frame, editor, body),
     }
     draw_status(frame, app, status);
@@ -323,6 +325,109 @@ fn draw_login(frame: &mut Frame, wizard: &LoginWizard, body: Rect) {
 }
 
 /// A `width` x `height` rectangle in the middle of `area`, shrunk to fit.
+/// A line of a list: a marker, the text, and a dim note after it.
+fn list_row(selected: bool, text: String, note: String, enabled: bool) -> Line<'static> {
+    let marker = if selected { "▸ " } else { "  " };
+    let style = match (selected, enabled) {
+        (true, true) => Style::new().fg(Color::Cyan).bold(),
+        (true, false) => Style::new().fg(Color::Red),
+        (false, true) => Style::default(),
+        (false, false) => DIM,
+    };
+    Line::from(vec![
+        Span::styled(format!("{marker}{text}"), style),
+        Span::styled(note, DIM),
+    ])
+}
+
+fn draw_picker(frame: &mut Frame, picker: &ModelPicker, body: Rect) {
+    let mut lines: Vec<Line> = Vec::new();
+    let title = match picker.step() {
+        picker::Step::Target => {
+            lines.push(Line::from("What do you want to change?"));
+            lines.push(Line::default());
+            for (index, (target, assignment)) in picker.target_rows().into_iter().enumerate() {
+                lines.push(list_row(
+                    index == picker.selected(),
+                    format!("{:<15}", target.label()),
+                    format!("{}/{}", assignment.provider, assignment.model),
+                    true,
+                ));
+            }
+            " /model "
+        }
+        picker::Step::Provider => {
+            lines.push(Line::from(format!(
+                "Which provider serves the {}?",
+                picker.target().label()
+            )));
+            lines.push(Line::default());
+            for (index, row) in picker.provider_rows().iter().enumerate() {
+                let note = match (&row.problem, row.current) {
+                    (Some(problem), _) => problem.clone(),
+                    (None, true) => "current".to_owned(),
+                    (None, false) => String::new(),
+                };
+                lines.push(list_row(
+                    index == picker.selected(),
+                    format!("{:<13}", row.id),
+                    note,
+                    row.problem.is_none(),
+                ));
+            }
+            " /model · provider "
+        }
+        picker::Step::Model | picker::Step::Custom => {
+            lines.push(Line::from(format!(
+                "Which model for the {} on {}?",
+                picker.target().label(),
+                picker.chosen_provider()
+            )));
+            lines.push(Line::default());
+            for (index, row) in picker.model_rows().iter().enumerate() {
+                let (text, note) = match row {
+                    ModelRow::Model { name, current } => (
+                        name.clone(),
+                        if *current { "current" } else { "" }.to_owned(),
+                    ),
+                    ModelRow::Other => ("Type another name…".to_owned(), String::new()),
+                };
+                lines.push(list_row(index == picker.selected(), text, note, true));
+            }
+            lines.push(Line::default());
+            if picker.step() == picker::Step::Custom {
+                lines.push(Line::from("Model name:"));
+                lines.push(Line::from(picker.input().lines().concat()));
+            } else {
+                lines.push(Line::from(Span::styled(
+                    "Names are suggestions: cwsh cannot check them against your account.",
+                    DIM,
+                )));
+            }
+            " /model · model "
+        }
+    };
+    if let Some(error) = picker.error() {
+        lines.push(Line::default());
+        lines.push(Line::from(Span::styled(
+            error.to_owned(),
+            Style::new().fg(Color::Red),
+        )));
+    }
+
+    let height = u16::try_from(lines.len())
+        .unwrap_or(u16::MAX)
+        .saturating_add(2);
+    let area = centered(body, 76, height);
+    frame.render_widget(Clear, area);
+    let block = Block::bordered()
+        .border_style(Style::new().fg(Color::Cyan))
+        .title(title);
+    let inner = block.inner(area).inner(ratatui::layout::Margin::new(1, 0));
+    frame.render_widget(block, area);
+    frame.render_widget(Paragraph::new(lines), inner);
+}
+
 fn centered(area: Rect, width: u16, height: u16) -> Rect {
     let width = width.min(area.width);
     let height = height.min(area.height);
@@ -404,6 +509,13 @@ fn draw_status(frame: &mut Frame, app: &App, area: Rect) {
         Mode::Login(wizard) => Line::from(Span::styled(
             match wizard.step() {
                 Step::Value => " Enter save  Esc back  Ctrl+C cancel",
+                _ => " Up/Down choose  Enter select  Esc back  Ctrl+C cancel",
+            },
+            DIM,
+        )),
+        Mode::ModelPicker(picker) => Line::from(Span::styled(
+            match picker.step() {
+                picker::Step::Custom => " Enter confirm  Esc back  Ctrl+C cancel",
                 _ => " Up/Down choose  Enter select  Esc back  Ctrl+C cancel",
             },
             DIM,

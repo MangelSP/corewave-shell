@@ -16,6 +16,7 @@ use ratatui_textarea::TextArea;
 use super::conversation::Conversation;
 use super::editor::{self, ConfigEditor};
 use super::login::{self, LoginWizard, Submission};
+use super::picker::{self, ModelPicker, Target};
 use super::slash::{
     self, Command, CommandInfo, ConfigAction, DetectAction, ModsAction, SkillsAction,
 };
@@ -94,6 +95,7 @@ impl Entry {
 pub enum Mode {
     Chat,
     Login(Box<LoginWizard>),
+    ModelPicker(Box<ModelPicker>),
     Editor(Box<ConfigEditor>),
 }
 
@@ -335,6 +337,7 @@ impl App {
                 self.after_edit();
             }
             Mode::Login(wizard) => wizard.paste(text),
+            Mode::ModelPicker(picker) => picker.paste(text),
             Mode::Editor(editor) => editor.paste(text),
         }
     }
@@ -351,6 +354,14 @@ impl App {
                 };
                 self.after_login(outcome)
             }
+            Mode::ModelPicker(picker) => {
+                let outcome = if is_ctrl(&key, 'c') {
+                    picker::Outcome::Cancel
+                } else {
+                    picker.handle_key(key)
+                };
+                self.after_picker(outcome)
+            }
             Mode::Editor(editor) => match editor.handle_key(key) {
                 editor::Outcome::Continue => Vec::new(),
                 editor::Outcome::Save(text) => vec![Effect::SaveConfig(text)],
@@ -359,6 +370,52 @@ impl App {
                     Vec::new()
                 }
             },
+        }
+    }
+
+    fn after_picker(&mut self, outcome: picker::Outcome) -> Vec<Effect> {
+        match outcome {
+            picker::Outcome::Continue => Vec::new(),
+            picker::Outcome::Cancel => {
+                self.mode = Mode::Chat;
+                self.push(Entry::system("Nothing changed."));
+                Vec::new()
+            }
+            picker::Outcome::Submit(choice) => {
+                self.mode = Mode::Chat;
+                let current = match choice.target {
+                    Target::Orchestrator => (
+                        self.config.orchestrator.provider,
+                        self.config.orchestrator.model.clone(),
+                    ),
+                    Target::Role(role) => self
+                        .config
+                        .roles
+                        .get(&role)
+                        .map(|a| (a.provider, a.model.clone()))
+                        .unwrap_or((choice.provider, String::new())),
+                };
+                if current == (choice.provider, choice.model.clone()) {
+                    self.push(Entry::system(format!(
+                        "{} already uses {}/{}; nothing changed.",
+                        choice.target.label(),
+                        choice.provider,
+                        choice.model
+                    )));
+                    return Vec::new();
+                }
+                match choice.target {
+                    Target::Orchestrator => vec![Effect::SetOrchestrator {
+                        provider: Some(choice.provider),
+                        model: choice.model,
+                    }],
+                    Target::Role(role) => vec![Effect::Swap {
+                        role,
+                        provider: choice.provider,
+                        model: choice.model,
+                    }],
+                }
+            }
         }
     }
 
@@ -667,7 +724,12 @@ impl App {
                 Vec::new()
             }
             Command::Config(action) => self.run_config(action),
-            Command::Model(None) => self.say(views::roles(&self.config, &self.unavailable)),
+            Command::Model(None) => {
+                self.mode =
+                    Mode::ModelPicker(Box::new(ModelPicker::new(&self.config, &self.unavailable)));
+                Vec::new()
+            }
+            Command::ModelList => self.say(views::roles(&self.config, &self.unavailable)),
             Command::Model(Some(change)) => vec![Effect::SetOrchestrator {
                 provider: change.provider,
                 model: change.model,

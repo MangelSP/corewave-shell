@@ -165,7 +165,8 @@ when its provider cannot run). Start with `/login` if nothing is connected yet.
 | `/config`, `/config show`, `/config path`   | Where the config lives and its warnings / the config with keys masked |
 | `/config edit`                              | Edit `config.toml` in an embedded editor                 |
 | `/detect`, `/detect apply`                  | Find the AI tools installed here / enable the ones cwsh can use |
-| `/model`, `/model [provider] <name>`        | Show every role's model / change the orchestrator's (and its provider) |
+| `/model`                                    | Pick with the keyboard: what to change, then its provider, then its model |
+| `/model list`, `/model [provider] <name>`   | Show every role's model / set the orchestrator's (and its provider) by name |
 | `/swap <role> <provider> <model>`           | Hot-swap a role's subagent and save it                   |
 | `/clear`, `/compact`                        | Forget the conversation / have Opus summarize it         |
 | `/context`, `/cost`                         | Conversation sent along with each goal / calls and tokens per provider |
@@ -175,6 +176,19 @@ when its provider cannot run). Start with `/login` if nothing is connected yet.
 | `/quit`                                     | Leave                                                    |
 
 Things worth knowing:
+
+- **The `/model` picker.** `/model` opens three steps: the orchestrator or one
+  of the roles (each shows who serves it now), a provider, then a model. A
+  provider that cannot be used is listed with the reason (disabled, no key, an
+  agent that cannot plan, or reserved for the orchestrator) and cannot be
+  entered. The models offered are a short built-in list of names this project
+  already relies on, plus the one in use now; `cwsh` cannot ask a provider
+  which models your account may use without spending quota, so it never claims
+  one is available. Pick "Type another name" for anything else. The choice goes
+  through the same path as `/swap` and `/model <name>`: validated, saved with
+  your comments kept, and applied to later calls (one in flight finishes where
+  it started). Not in the picker yet: favourites, recent models and per-role
+  fallback chains.
 
 - **`/login` and your keys.** A pasted key is hidden on screen, never echoed
   into the conversation, and saved to `config.toml` (owner-only, your comments
