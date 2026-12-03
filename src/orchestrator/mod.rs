@@ -168,7 +168,8 @@ impl Orchestrator {
     ) -> Result<Report, OrchestratorError> {
         self.emit(Event::Planning);
         let all_mods: Vec<&Mod> = self.mods.iter().collect();
-        let planner = prompts::with_standing(prompts::PLANNER, &all_mods);
+        let role_workspace = self.runtime.role_workspace_access().await;
+        let planner = prompts::planner(&role_workspace, workspace.is_some(), &all_mods);
         let reviewer = prompts::with_standing(prompts::REVIEWER, &all_mods);
         let plan: Plan = self
             .ask_json(

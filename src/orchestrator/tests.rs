@@ -371,7 +371,10 @@ async fn without_mods_the_prompts_are_exactly_the_built_in_ones() {
         .unwrap();
 
     let opus = h.anthropic.calls();
-    assert_eq!(system_of(&opus[0]), prompts::PLANNER);
+    assert_eq!(
+        system_of(&opus[0]),
+        prompts::planner(&BTreeMap::new(), false, &[])
+    );
     assert_eq!(system_of(&opus[1]), prompts::REVIEWER);
     assert_eq!(
         system_of(&h.deepseek.calls()[0]),
@@ -575,4 +578,87 @@ async fn a_task_served_by_a_backup_says_so_and_still_completes() {
         }
         _ => unreachable!(),
     }
+}
+
+#[tokio::test]
+async fn planner_tags_workspace_and_text_only_roles_when_workspace_is_present() {
+    let dir = tempfile::tempdir().unwrap();
+    let anthropic = FakeProvider::new(ProviderId::Anthropic)
+        .replying(&[r#"{"summary":"ok","direct_answer":"done","tasks":[]}"#])
+        .shared();
+    let junie = FakeProvider::new(ProviderId::Junie).mutating().shared();
+    let deepseek = FakeProvider::new(ProviderId::Deepseek).shared();
+    let mut config = Config::default();
+    config.roles.insert(
+        Role::Coder,
+        RoleAssignment {
+            provider: ProviderId::Junie,
+            model: "default".to_owned(),
+        },
+    );
+    config.roles.insert(
+        Role::Architect,
+        RoleAssignment {
+            provider: ProviderId::Deepseek,
+            model: "deepseek-reasoner".to_owned(),
+        },
+    );
+    let providers: Vec<Arc<dyn Provider>> = vec![anthropic.clone(), junie, deepseek];
+    let runtime = RuntimeManager::with_providers(config, dir.path().join("config.toml"), providers);
+
+    Orchestrator::new(runtime)
+        .run("inspect the repo", Some(dir.path().to_path_buf()))
+        .await
+        .unwrap();
+
+    let calls = anthropic.calls();
+    let system = system_of(&calls[0]);
+    assert!(
+        system.contains("- coder: writes and edits code. [workspace:"),
+        "{system}"
+    );
+    assert!(
+        system.contains(
+            "- architect: designs structure, reasons about trade-offs and approaches. [text-only:"
+        ),
+        "{system}"
+    );
+    assert!(
+        system.contains(
+            "Only assign tasks that require reading, inspecting, or editing project files"
+        ),
+        "{system}"
+    );
+}
+
+#[tokio::test]
+async fn planner_marks_all_roles_text_only_when_no_workspace_is_given() {
+    let dir = tempfile::tempdir().unwrap();
+    let anthropic = FakeProvider::new(ProviderId::Anthropic)
+        .replying(&[r#"{"summary":"ok","direct_answer":"done","tasks":[]}"#])
+        .shared();
+    let junie = FakeProvider::new(ProviderId::Junie).mutating().shared();
+    let mut config = Config::default();
+    config.roles.insert(
+        Role::Coder,
+        RoleAssignment {
+            provider: ProviderId::Junie,
+            model: "default".to_owned(),
+        },
+    );
+    let providers: Vec<Arc<dyn Provider>> = vec![anthropic.clone(), junie];
+    let runtime = RuntimeManager::with_providers(config, dir.path().join("config.toml"), providers);
+
+    Orchestrator::new(runtime)
+        .run("just a question", None)
+        .await
+        .unwrap();
+
+    let calls = anthropic.calls();
+    let system = system_of(&calls[0]);
+    assert!(!system.contains("[workspace:"), "{system}");
+    assert!(
+        system.contains("- coder: writes and edits code. [text-only:"),
+        "{system}"
+    );
 }

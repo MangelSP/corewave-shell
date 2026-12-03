@@ -91,11 +91,13 @@ command = "junie"
 enabled = false
 command = "claude"
 
-# Google Antigravity (`agy`), run headless in plan mode (answers without
-# editing files) with the sign-in the tool already has, so there is no key here.
-# Each call carries a large fixed context of its own (about 40k tokens), which
-# /cost will show. The prompt is passed as an argument, so very long prompts
-# are refused with a clear error.
+# Google Antigravity (`agy`), run headless with the sign-in the tool already
+# has, so there is no key here. When given a workspace (worker roles), it runs
+# in that directory with `--mode accept-edits --dangerously-skip-permissions`
+# so it can read and edit project files; without a workspace, it stays in plan
+# mode. Each call carries a large fixed context of its own (about 40k tokens),
+# which /cost will show. The prompt is passed as an argument, so very long
+# prompts are refused with a clear error.
 [providers.antigravity]
 enabled = false
 command = "agy"

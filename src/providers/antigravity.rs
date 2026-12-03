@@ -1,9 +1,12 @@
 //! Google Antigravity (`agy`), run headless as a one-shot subprocess.
 //!
 //! It uses the sign-in the Antigravity CLI already has, so there is no key
-//! here, and `cwsh` never reads its credential files. The call runs in plan
-//! mode (`--mode plan`), which answers without editing files, from a neutral
-//! directory, so it behaves like an API call.
+//! here, and `cwsh` never reads its credential files. When a `workspace` is
+//! given, `agy` runs in that directory with `--mode accept-edits` and
+//! `--dangerously-skip-permissions` so it can read and edit project files;
+//! [`Provider::mutates_workspace`] is therefore true and the runtime serializes
+//! requests per directory. Without a `workspace`, it runs in `--mode plan`
+//! from a neutral directory (text-only).
 //!
 //! Two things to know. The prompt must go in as an argument (`agy` does not
 //! read stdin), so a prompt too large for one command-line argument is refused
@@ -55,18 +58,22 @@ impl Antigravity {
     }
 
     fn args(request: &CompletionRequest, prompt: String) -> Vec<String> {
-        let mut args: Vec<String> = [
-            "--print",
-            &prompt,
-            "--output-format",
-            "json",
-            // Answers without editing files.
-            "--mode",
-            "plan",
-            "--disable-slash-commands",
-        ]
-        .map(str::to_owned)
-        .into();
+        let mut args: Vec<String> = vec![
+            "--print".to_owned(),
+            prompt,
+            "--output-format".to_owned(),
+            "json".to_owned(),
+            "--disable-slash-commands".to_owned(),
+        ];
+        if request.workspace.is_some() {
+            args.push("--mode".to_owned());
+            args.push("accept-edits".to_owned());
+            args.push("--dangerously-skip-permissions".to_owned());
+        } else {
+            // Text-only when no workspace is provided.
+            args.push("--mode".to_owned());
+            args.push("plan".to_owned());
+        }
         if !request.model.is_empty() && request.model != DEFAULT_MODEL {
             args.push("--model".to_owned());
             args.push(request.model.clone());
@@ -144,6 +151,10 @@ impl Provider for Antigravity {
         ID
     }
 
+    fn mutates_workspace(&self) -> bool {
+        true
+    }
+
     async fn complete(&self, request: &CompletionRequest) -> Result<Completion, ProviderError> {
         let prompt = render_prompt(request);
         if prompt.len() > MAX_PROMPT_BYTES {
@@ -163,7 +174,7 @@ impl Provider for Antigravity {
             command: &self.command,
             args: Self::args(request, prompt),
             stdin: None,
-            workspace: Some(&neutral),
+            workspace: request.workspace.as_deref().or(Some(&neutral)),
             timeout: self.timeout,
             forwards: is_forwarded,
         })
@@ -182,15 +193,33 @@ mod tests {
         "cache_read_tokens":16,"total_tokens":40496}}"#;
 
     #[test]
-    fn the_call_is_text_only_and_the_prompt_is_an_argument() {
+    fn without_workspace_the_call_is_text_only_and_the_prompt_is_an_argument() {
         let request = CompletionRequest::new("default", "hi");
         let args = Antigravity::args(&request, "the prompt".to_owned());
 
         assert!(args.windows(2).any(|w| w == ["--print", "the prompt"]));
         assert!(args.windows(2).any(|w| w == ["--output-format", "json"]));
         assert!(args.windows(2).any(|w| w == ["--mode", "plan"]));
+        assert!(!args.contains(&"--dangerously-skip-permissions".to_owned()));
         assert!(args.contains(&"--disable-slash-commands".to_owned()));
         assert!(!args.contains(&"--model".to_owned()));
+    }
+
+    #[test]
+    fn with_workspace_the_call_allows_edits() {
+        let request =
+            CompletionRequest::new("default", "hi").with_workspace(Some("/work/app".into()));
+        let args = Antigravity::args(&request, "the prompt".to_owned());
+
+        assert!(args.windows(2).any(|w| w == ["--mode", "accept-edits"]));
+        assert!(args.contains(&"--dangerously-skip-permissions".to_owned()));
+        assert!(!args.windows(2).any(|w| w == ["--mode", "plan"]));
+    }
+
+    #[test]
+    fn antigravity_declares_workspace_mutation() {
+        let provider = Antigravity::new(&ProviderConfig::default()).unwrap();
+        assert!(provider.mutates_workspace());
     }
 
     #[test]
@@ -269,7 +298,7 @@ mod tests {
         }
 
         #[tokio::test]
-        async fn it_runs_in_a_neutral_directory_not_the_project() {
+        async fn with_workspace_it_runs_in_the_project_directory() {
             let dir = tempfile::tempdir().unwrap();
             let provider = script(
                 dir.path(),
@@ -278,6 +307,23 @@ mod tests {
             let project = tempfile::tempdir().unwrap();
             let request = CompletionRequest::new("default", "hi")
                 .with_workspace(Some(project.path().to_path_buf()));
+
+            let completion = provider.complete(&request).await.unwrap();
+
+            assert_eq!(
+                completion.text,
+                project.path().canonicalize().unwrap().display().to_string()
+            );
+        }
+
+        #[tokio::test]
+        async fn without_workspace_it_runs_in_a_neutral_directory() {
+            let dir = tempfile::tempdir().unwrap();
+            let provider = script(
+                dir.path(),
+                r#"printf '{"status":"SUCCESS","response":"%s"}' "$(pwd -P)""#,
+            );
+            let request = CompletionRequest::new("default", "hi");
 
             let completion = provider.complete(&request).await.unwrap();
 

@@ -167,9 +167,9 @@ impl State {
 /// Local and agentic backends are serialized by default.
 fn default_concurrency(id: ProviderId) -> usize {
     match id {
-        ProviderId::Ollama | ProviderId::Junie => 1,
+        ProviderId::Ollama | ProviderId::Junie | ProviderId::Antigravity => 1,
         // Each call is a whole `claude` process on the user's own login.
-        ProviderId::ClaudeCode | ProviderId::Antigravity => 2,
+        ProviderId::ClaudeCode => 2,
         _ => DEFAULT_CONCURRENCY,
     }
 }
@@ -249,6 +249,23 @@ impl RuntimeManager {
 
     pub async fn assignments(&self) -> BTreeMap<Role, RoleAssignment> {
         self.inner.state.read().await.config.roles.clone()
+    }
+
+    /// Whether each role's currently assigned provider can access the project workspace.
+    pub async fn role_workspace_access(&self) -> BTreeMap<Role, bool> {
+        let state = self.inner.state.read().await;
+        Role::ALL
+            .into_iter()
+            .map(|role| {
+                let can_access = state
+                    .config
+                    .roles
+                    .get(&role)
+                    .and_then(|assignment| state.providers.get(&assignment.provider))
+                    .is_some_and(|provider| provider.mutates_workspace());
+                (role, can_access)
+            })
+            .collect()
     }
 
     /// Why each provider is unusable right now (empty when all are fine).
