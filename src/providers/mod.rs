@@ -5,6 +5,7 @@
 //!   Gemini (its compatible endpoint) and Ollama.
 //! - [`junie_cli`]: JetBrains Junie CLI run as a subprocess.
 //! - [`claude_code`]: Claude Code run headless, with your existing login.
+//! - [`antigravity`]: Google Antigravity (`agy`), headless, with its own sign-in.
 //!   Subprocess providers share [`cli_agent`].
 //!
 //! Providers only know how to turn a [`CompletionRequest`] into a
@@ -12,6 +13,7 @@
 //! `runtime`.
 
 pub mod anthropic;
+pub mod antigravity;
 pub mod claude_code;
 pub(crate) mod cli_agent;
 pub mod junie_cli;
@@ -212,6 +214,7 @@ pub fn build(id: ProviderId, config: &ProviderConfig) -> Result<Arc<dyn Provider
         }
         ProviderId::Junie => Arc::new(junie_cli::JunieCli::new(config)?),
         ProviderId::ClaudeCode => Arc::new(claude_code::ClaudeCode::new(config)?),
+        ProviderId::Antigravity => Arc::new(antigravity::Antigravity::new(config)?),
     };
     Ok(provider)
 }

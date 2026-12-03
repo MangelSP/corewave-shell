@@ -22,17 +22,19 @@ pub enum ProviderId {
     Gemini,
     Junie,
     ClaudeCode,
+    Antigravity,
     Ollama,
 }
 
 impl ProviderId {
-    pub const ALL: [ProviderId; 7] = [
+    pub const ALL: [ProviderId; 8] = [
         Self::Anthropic,
         Self::Deepseek,
         Self::Openai,
         Self::Gemini,
         Self::Junie,
         Self::ClaudeCode,
+        Self::Antigravity,
         Self::Ollama,
     ];
 
@@ -44,6 +46,7 @@ impl ProviderId {
             Self::Gemini => "gemini",
             Self::Junie => "junie",
             Self::ClaudeCode => "claude_code",
+            Self::Antigravity => "antigravity",
             Self::Ollama => "ollama",
         }
     }
@@ -328,6 +331,13 @@ fn default_providers() -> BTreeMap<ProviderId, ProviderConfig> {
             ProviderId::ClaudeCode,
             ProviderConfig {
                 command: Some("claude".to_owned()),
+                ..ProviderConfig::default()
+            },
+        ),
+        (
+            ProviderId::Antigravity,
+            ProviderConfig {
+                command: Some("agy".to_owned()),
                 ..ProviderConfig::default()
             },
         ),

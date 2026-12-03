@@ -39,8 +39,20 @@ and, for Claude Code, whether it is signed in. It never reads their credential
 files and never enables anything by itself: `cwsh detect --apply` (or
 `/detect apply`) enables the ones `cwsh` has an adapter for, and moves the
 orchestrator to Claude Code only if the current one cannot run. It does not
-reassign roles; it prints the `/swap` commands it suggests. Antigravity, Gemini
-CLI and Codex are listed but have no adapter yet.
+reassign roles; it prints the `/swap` commands it suggests.
+
+Supported today: Claude Code (`claude_code`), Junie (`junie`), Antigravity
+(`antigravity`) and Ollama. Gemini CLI and OpenAI Codex are listed but have no
+adapter: Gemini CLI answered an authentication error on the machine this was
+tested on (Google no longer supports that client for individual accounts and
+points to Antigravity), and Codex could not be checked against a successful
+answer there. Both are easy to add once they can be verified.
+
+**Antigravity** (`agy`) runs headless in plan mode (it answers without editing
+files) with its own sign-in. Two caveats: every call carries a large fixed
+context of its own (about 40k tokens for a one-word answer, visible in
+`/cost`), and the prompt travels as a command-line argument, so a prompt over
+about 100 KB is refused with a clear error.
 
 If `claude` (Claude Code) is installed and signed in, point the orchestrator at
 it. `cwsh` starts the official binary headless; it never reads Claude Code's
@@ -248,8 +260,8 @@ src/
   commands.rs       `roles`, `swap` and `run`
   config/           typed schema, validation, secrets, paths, file store
   providers/        anthropic, openai_compat (DeepSeek, OpenAI, Gemini,
-                    Ollama), junie_cli and claude_code (subprocesses, sharing
-                    cli_agent)
+                    Ollama), junie_cli, claude_code and antigravity
+                    (subprocesses, sharing cli_agent)
   runtime/          RuntimeManager: hot-swap, semaphores, workspace locks
   orchestrator/     Claude Opus planning, delegation and validation
   shell/            ratatui TUI: app state (no I/O), ui, runner, slash

@@ -54,7 +54,7 @@ const KNOWN: &[Known] = &[
     Known {
         command: "agy",
         label: "Antigravity",
-        provider: None,
+        provider: Some(ProviderId::Antigravity),
         asks_login: false,
     },
     Known {

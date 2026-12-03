@@ -13,7 +13,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 
-use super::cli_agent::{self, Invocation};
+use super::cli_agent::{self, Invocation, render_prompt};
 use super::{Completion, CompletionRequest, Provider, ProviderError, Usage, subprocess_timeout};
 use crate::config::{ProviderConfig, ProviderId};
 
@@ -64,17 +64,6 @@ impl JunieCli {
         }
         args
     }
-}
-
-/// Junie takes one task string, so the system prompt and the conversation are
-/// flattened into it.
-fn render_prompt(request: &CompletionRequest) -> String {
-    let mut parts = Vec::new();
-    if let Some(system) = &request.system {
-        parts.push(system.clone());
-    }
-    parts.push(cli_agent::flatten_messages(&request.messages));
-    parts.join("\n\n")
 }
 
 /// Junie gets the basic environment plus its own `JUNIE_*` settings, never

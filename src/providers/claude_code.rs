@@ -171,14 +171,15 @@ impl Provider for ClaudeCode {
     }
 
     async fn complete(&self, request: &CompletionRequest) -> Result<Completion, ProviderError> {
+        // Nothing is read or written, so the project directory is not needed;
+        // running elsewhere keeps a project's own `CLAUDE.md` out of the call.
+        let neutral = cli_agent::neutral_dir();
         let stdout = cli_agent::run(Invocation {
             provider: ID,
             command: &self.command,
             args: Self::args(request),
             stdin: Some(cli_agent::flatten_messages(&request.messages)),
-            // Nothing is read or written, so the project directory is not
-            // needed (and a project `CLAUDE.md` is not picked up).
-            workspace: None,
+            workspace: Some(&neutral),
             timeout: self.timeout,
             forwards: is_forwarded,
         })
@@ -307,6 +308,24 @@ mod tests {
 
             assert_eq!(completion.text, "hello");
             assert_eq!(std::fs::read_to_string(seen).unwrap(), "the whole prompt");
+        }
+
+        #[tokio::test]
+        async fn it_runs_in_a_neutral_directory_not_the_project() {
+            let dir = tempfile::tempdir().unwrap();
+            let provider = script(
+                dir.path(),
+                r#"cat >/dev/null
+printf '{"result":"%s"}' "$(pwd -P)""#,
+            );
+            let project = tempfile::tempdir().unwrap();
+            let request = CompletionRequest::new("default", "hi")
+                .with_workspace(Some(project.path().to_path_buf()));
+
+            let completion = provider.complete(&request).await.unwrap();
+
+            let neutral = std::env::temp_dir().canonicalize().unwrap();
+            assert_eq!(completion.text, neutral.display().to_string());
         }
 
         #[tokio::test]

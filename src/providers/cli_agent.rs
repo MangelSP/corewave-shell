@@ -5,14 +5,14 @@
 //! ours: the other providers' API keys must not leak into it. Each provider
 //! adds the few variables its own tool needs on top of [`is_base_env`].
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
 
 use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
 
-use super::{ChatRole, Message, ProviderError, truncate};
+use super::{ChatRole, CompletionRequest, Message, ProviderError, truncate};
 use crate::config::ProviderId;
 
 const MAX_STDERR: usize = 500;
@@ -116,6 +116,22 @@ pub(crate) fn is_base_env(name: &str) -> bool {
         "COMSPEC",
     ];
     EXACT.contains(&name) || name.starts_with("LC_") || name.starts_with("XDG_")
+}
+
+/// Where a text-only tool runs: a directory with nothing of the user's in it,
+/// so it cannot pick up a project's instructions or files by accident.
+pub(crate) fn neutral_dir() -> PathBuf {
+    std::env::temp_dir()
+}
+
+/// One prompt string: the system prompt (if any), then the conversation.
+pub(crate) fn render_prompt(request: &CompletionRequest) -> String {
+    let mut parts = Vec::new();
+    if let Some(system) = &request.system {
+        parts.push(system.clone());
+    }
+    parts.push(flatten_messages(&request.messages));
+    parts.join("\n\n")
 }
 
 /// The tools take one prompt string, so a conversation is flattened into it.

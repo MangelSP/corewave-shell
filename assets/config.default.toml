@@ -62,6 +62,15 @@ command = "junie"
 enabled = false
 command = "claude"
 
+# Google Antigravity (`agy`), run headless in plan mode (answers without
+# editing files) with the sign-in the tool already has, so there is no key here.
+# Each call carries a large fixed context of its own (about 40k tokens), which
+# /cost will show. The prompt is passed as an argument, so very long prompts
+# are refused with a clear error.
+[providers.antigravity]
+enabled = false
+command = "agy"
+
 # Local models. Disabled by default; requests are serialized (concurrency 1)
 # so a CPU-only server is not saturated.
 [providers.ollama]

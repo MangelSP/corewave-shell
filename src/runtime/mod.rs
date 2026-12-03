@@ -150,7 +150,7 @@ fn default_concurrency(id: ProviderId) -> usize {
     match id {
         ProviderId::Ollama | ProviderId::Junie => 1,
         // Each call is a whole `claude` process on the user's own login.
-        ProviderId::ClaudeCode => 2,
+        ProviderId::ClaudeCode | ProviderId::Antigravity => 2,
         _ => DEFAULT_CONCURRENCY,
     }
 }
