@@ -4,12 +4,16 @@
 //! - [`openai_compat`]: any `/chat/completions` server: DeepSeek, OpenAI,
 //!   Gemini (its compatible endpoint) and Ollama.
 //! - [`junie_cli`]: JetBrains Junie CLI run as a subprocess.
+//! - [`claude_code`]: Claude Code run headless, with your existing login.
+//!   Subprocess providers share [`cli_agent`].
 //!
 //! Providers only know how to turn a [`CompletionRequest`] into a
 //! [`Completion`]. Queuing, concurrency limits and hot-swapping live in
 //! `runtime`.
 
 pub mod anthropic;
+pub mod claude_code;
+pub(crate) mod cli_agent;
 pub mod junie_cli;
 pub mod openai_compat;
 #[cfg(test)]
@@ -207,6 +211,7 @@ pub fn build(id: ProviderId, config: &ProviderConfig) -> Result<Arc<dyn Provider
             Arc::new(openai_compat::OpenAiCompat::new(id, config)?)
         }
         ProviderId::Junie => Arc::new(junie_cli::JunieCli::new(config)?),
+        ProviderId::ClaudeCode => Arc::new(claude_code::ClaudeCode::new(config)?),
     };
     Ok(provider)
 }

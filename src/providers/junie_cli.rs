@@ -9,23 +9,18 @@
 //! Junie signs in on its own (`junie` once, or `JUNIE_*` variables), so there
 //! is no API key here.
 
-use std::process::Stdio;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use tokio::process::Command;
 
-use super::{
-    ChatRole, Completion, CompletionRequest, Provider, ProviderError, Usage, subprocess_timeout,
-    truncate,
-};
+use super::cli_agent::{self, Invocation};
+use super::{Completion, CompletionRequest, Provider, ProviderError, Usage, subprocess_timeout};
 use crate::config::{ProviderConfig, ProviderId};
 
 const ID: ProviderId = ProviderId::Junie;
 const DEFAULT_COMMAND: &str = "junie";
 /// Model name meaning "let Junie choose" (no `--model` flag).
 const DEFAULT_MODEL: &str = "default";
-const MAX_STDERR: usize = 500;
 
 #[derive(Debug)]
 pub struct JunieCli {
@@ -71,52 +66,21 @@ impl JunieCli {
     }
 }
 
-/// Junie takes one task string, so the conversation is flattened into it.
+/// Junie takes one task string, so the system prompt and the conversation are
+/// flattened into it.
 fn render_prompt(request: &CompletionRequest) -> String {
     let mut parts = Vec::new();
     if let Some(system) = &request.system {
         parts.push(system.clone());
     }
-    let multi_turn = request.messages.len() > 1;
-    for message in &request.messages {
-        if multi_turn {
-            let label = match message.role {
-                ChatRole::User => "User",
-                ChatRole::Assistant => "Assistant",
-            };
-            parts.push(format!("{label}:\n{}", message.content));
-        } else {
-            parts.push(message.content.clone());
-        }
-    }
+    parts.push(cli_agent::flatten_messages(&request.messages));
     parts.join("\n\n")
 }
 
-/// The subprocess is a third-party agent, so it gets a minimal environment
-/// instead of ours: the other providers' API keys must not leak into it.
+/// Junie gets the basic environment plus its own `JUNIE_*` settings, never
+/// the other providers' API keys.
 fn is_forwarded(name: &str) -> bool {
-    const EXACT: &[&str] = &[
-        "PATH",
-        "HOME",
-        "USER",
-        "LOGNAME",
-        "SHELL",
-        "LANG",
-        "TERM",
-        "TMPDIR",
-        "TEMP",
-        "TMP",
-        "SYSTEMROOT",
-        "USERPROFILE",
-        "APPDATA",
-        "LOCALAPPDATA",
-        "PATHEXT",
-        "COMSPEC",
-    ];
-    EXACT.contains(&name)
-        || name.starts_with("LC_")
-        || name.starts_with("XDG_")
-        || name.starts_with("JUNIE_")
+    cli_agent::is_base_env(name) || name.starts_with("JUNIE_")
 }
 
 #[async_trait]
@@ -130,42 +94,18 @@ impl Provider for JunieCli {
     }
 
     async fn complete(&self, request: &CompletionRequest) -> Result<Completion, ProviderError> {
-        let mut command = Command::new(&self.command);
-        command
-            .args(Self::args(request))
-            .env_clear()
-            .envs(std::env::vars().filter(|(name, _)| is_forwarded(name)))
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            // If the timeout below drops the future, the child dies with it.
-            .kill_on_drop(true);
-        if let Some(workspace) = &request.workspace {
-            command.current_dir(workspace);
-        }
+        let stdout = cli_agent::run(Invocation {
+            provider: ID,
+            command: &self.command,
+            args: Self::args(request),
+            stdin: None,
+            workspace: request.workspace.as_deref(),
+            timeout: self.timeout,
+            forwards: is_forwarded,
+        })
+        .await?;
 
-        let spawn_error = |error| ProviderError::Spawn {
-            command: self.command.clone(),
-            error,
-        };
-        let child = command.spawn().map_err(spawn_error)?;
-        let output = tokio::time::timeout(self.timeout, child.wait_with_output())
-            .await
-            .map_err(|_| ProviderError::Timeout {
-                provider: ID,
-                seconds: self.timeout.as_secs(),
-            })?
-            .map_err(spawn_error)?;
-
-        if !output.status.success() {
-            return Err(ProviderError::CommandFailed {
-                command: self.command.clone(),
-                status: output.status.to_string(),
-                stderr: truncate(String::from_utf8_lossy(&output.stderr).trim(), MAX_STDERR),
-            });
-        }
-
-        let text = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+        let text = stdout.trim().to_owned();
         if text.is_empty() {
             return Err(ProviderError::BadResponse {
                 provider: ID,

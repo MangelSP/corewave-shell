@@ -132,7 +132,10 @@ pub enum Effect {
         provider: ProviderId,
         model: String,
     },
-    SetOrchestratorModel(String),
+    SetOrchestrator {
+        provider: Option<ProviderId>,
+        model: String,
+    },
     SaveLogin(Submission),
     OpenEditor,
     SaveConfig(String),
@@ -534,9 +537,10 @@ impl App {
 
     /// The reason the orchestrator cannot be used, if it cannot.
     fn orchestrator_problem(&self) -> Option<String> {
-        self.unavailable.get(&ProviderId::Anthropic).map(|reason| {
-            format!("The orchestrator cannot run: {reason}. Use /login to connect Anthropic.")
-        })
+        let provider = self.config.orchestrator.provider;
+        self.unavailable
+            .get(&provider)
+            .map(|reason| views::orchestrator_problem(provider, reason))
     }
 
     fn start_goal(&mut self, goal: String) -> Vec<Effect> {
@@ -613,7 +617,10 @@ impl App {
             }
             Command::Config(action) => self.run_config(action),
             Command::Model(None) => self.say(views::roles(&self.config, &self.unavailable)),
-            Command::Model(Some(model)) => vec![Effect::SetOrchestratorModel(model)],
+            Command::Model(Some(change)) => vec![Effect::SetOrchestrator {
+                provider: change.provider,
+                model: change.model,
+            }],
             Command::Swap {
                 role,
                 provider,

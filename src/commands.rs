@@ -21,18 +21,20 @@ pub async fn roles(global_path: &Path) -> Result<()> {
     let assignments = runtime.assignments().await;
     let unavailable = runtime.unavailable().await;
 
-    println!("{:<15} {:<10} {:<22} STATUS", "ROLE", "PROVIDER", "MODEL");
+    let orchestrator = runtime.orchestrator().await;
+
+    println!("{:<15} {:<12} {:<22} STATUS", "ROLE", "PROVIDER", "MODEL");
     println!(
-        "{:<15} {:<10} {:<22} {}",
+        "{:<15} {:<12} {:<22} {}",
         "orchestrator",
-        ProviderId::Anthropic,
-        runtime.orchestrator_model().await,
-        status(&unavailable, ProviderId::Anthropic)
+        orchestrator.provider,
+        orchestrator.model,
+        status(&unavailable, orchestrator.provider)
     );
     for role in Role::ALL {
         let assignment = &assignments[&role];
         println!(
-            "{:<15} {:<10} {:<22} {}",
+            "{:<15} {:<12} {:<22} {}",
             role,
             assignment.provider,
             assignment.model,

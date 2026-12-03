@@ -33,20 +33,20 @@ pub fn roles(config: &Config, unavailable: &BTreeMap<ProviderId, String>) -> Str
     };
 
     let mut lines = vec![format!(
-        "{:<15} {:<10} {:<24} STATUS",
+        "{:<15} {:<12} {:<24} STATUS",
         "ROLE", "PROVIDER", "MODEL"
     )];
     lines.push(format!(
-        "{:<15} {:<10} {:<24} {}",
+        "{:<15} {:<12} {:<24} {}",
         "orchestrator",
-        ProviderId::Anthropic,
+        config.orchestrator.provider,
         config.orchestrator.model,
-        state(ProviderId::Anthropic)
+        state(config.orchestrator.provider)
     ));
     for role in Role::ALL {
         if let Some(assignment) = config.roles.get(&role) {
             lines.push(format!(
-                "{:<15} {:<10} {:<24} {}",
+                "{:<15} {:<12} {:<24} {}",
                 role,
                 assignment.provider,
                 assignment.model,
@@ -120,7 +120,8 @@ pub fn config_summary(
         None => "Project config: none".to_owned(),
     });
     lines.push(format!(
-        "Orchestrator:   {} (anthropic fallback for roles: {})",
+        "Orchestrator:   {}/{} (Anthropic quota for roles: {})",
+        config.orchestrator.provider,
         config.orchestrator.model,
         if config.orchestrator.allow_fallback {
             "allowed"
@@ -215,14 +216,31 @@ pub fn report_entries(report: &Report) -> Vec<Entry> {
     entries
 }
 
+/// Why the orchestrator cannot run, and what to do about it. The reason
+/// already says "run /login" for a missing key, so that is not repeated.
+pub fn orchestrator_problem(provider: ProviderId, reason: &str) -> String {
+    let hint = if reason.contains("/login") {
+        String::new()
+    } else if provider.uses_api_key() {
+        format!(" Use /login to connect {provider}.")
+    } else {
+        format!(" Use /login to enable {provider}, or pick another with /model <provider> <model>.")
+    };
+    format!("The orchestrator cannot run: {reason}.{hint}")
+}
+
 pub fn banner(snapshot: &Snapshot, version: &str) -> Vec<Entry> {
     let mut entries = vec![Entry::system(format!(
         "cwsh {version}: {} orchestrates your subagents. Type a goal, or /help.",
         snapshot.config.orchestrator.model
     ))];
-    if let Some(reason) = snapshot.unavailable.get(&ProviderId::Anthropic) {
-        entries.push(Entry::error(format!(
-            "The orchestrator cannot run yet: {reason}. Use /login to connect Anthropic."
+    if let Some(reason) = snapshot
+        .unavailable
+        .get(&snapshot.config.orchestrator.provider)
+    {
+        entries.push(Entry::error(orchestrator_problem(
+            snapshot.config.orchestrator.provider,
+            reason,
         )));
     }
     let warnings = snapshot.config.warnings().len();

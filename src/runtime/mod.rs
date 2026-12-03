@@ -52,8 +52,8 @@ pub enum RuntimeError {
     #[error("cannot swap: {0}")]
     InvalidSwap(String),
 
-    #[error("invalid orchestrator model: {0}")]
-    InvalidModel(String),
+    #[error("invalid orchestrator: {0}")]
+    InvalidOrchestrator(String),
 }
 
 /// What a successful [`RuntimeManager::swap`] changed.
@@ -149,6 +149,8 @@ impl State {
 fn default_concurrency(id: ProviderId) -> usize {
     match id {
         ProviderId::Ollama | ProviderId::Junie => 1,
+        // Each call is a whole `claude` process on the user's own login.
+        ProviderId::ClaudeCode => 2,
         _ => DEFAULT_CONCURRENCY,
     }
 }
@@ -240,14 +242,16 @@ impl RuntimeManager {
     }
 
     pub async fn orchestrator_model(&self) -> String {
-        self.inner
-            .state
-            .read()
-            .await
-            .config
-            .orchestrator
-            .model
-            .clone()
+        self.orchestrator().await.model
+    }
+
+    /// Who plans and reviews right now.
+    pub async fn orchestrator(&self) -> RoleAssignment {
+        let state = self.inner.state.read().await;
+        RoleAssignment {
+            provider: state.config.orchestrator.provider,
+            model: state.config.orchestrator.model.clone(),
+        }
     }
 
     /// Points `role` at another provider and model, and saves it.
@@ -270,12 +274,11 @@ impl RuntimeManager {
         // Held until the end, so two swaps cannot interleave.
         let mut state = self.inner.state.write().await;
 
-        if provider == ProviderId::Anthropic && !state.config.orchestrator.allow_fallback {
-            return Err(RuntimeError::InvalidSwap(
-                "anthropic is reserved for the orchestrator; set \
+        if provider.spends_anthropic_quota() && !state.config.orchestrator.allow_fallback {
+            return Err(RuntimeError::InvalidSwap(format!(
+                "{provider} is reserved for the orchestrator; set \
                  orchestrator.allow_fallback = true to use it for a role"
-                    .into(),
-            ));
+            )));
         }
         state.target(provider)?;
 
@@ -309,26 +312,51 @@ impl RuntimeManager {
         })
     }
 
-    /// Changes the orchestrator's model and saves it. Returns the previous
-    /// model. Same order as [`RuntimeManager::swap`]: validate, write, apply.
-    pub async fn set_orchestrator_model(&self, model: &str) -> Result<String, RuntimeError> {
+    /// Changes the orchestrator's model, and its provider when one is given,
+    /// and saves it. Returns what it was before. Same order as
+    /// [`RuntimeManager::swap`]: validate, write, apply.
+    pub async fn set_orchestrator(
+        &self,
+        provider: Option<ProviderId>,
+        model: &str,
+    ) -> Result<RoleAssignment, RuntimeError> {
         let model = model.trim();
         if model.is_empty() {
-            return Err(RuntimeError::InvalidModel("it must not be empty".into()));
+            return Err(RuntimeError::InvalidOrchestrator(
+                "the model must not be empty".into(),
+            ));
         }
 
         let mut state = self.inner.state.write().await;
 
+        let current = state.config.orchestrator.provider;
+        let provider = provider.unwrap_or(current);
+        if !provider.can_orchestrate() {
+            return Err(RuntimeError::InvalidOrchestrator(format!(
+                "{provider} edits files and cannot plan; use anthropic, claude_code, \
+                 openai, gemini or deepseek"
+            )));
+        }
+        if provider != current {
+            // Moving to another provider needs it to work; a model change
+            // does not (the banner already says when the current one cannot).
+            state.target(provider)?;
+        }
+
         let path = self.inner.config_path.clone();
         let saved_model = model.to_owned();
-        tokio::task::spawn_blocking(move || store::set_orchestrator_model(&path, &saved_model))
-            .await
-            .expect("the config writer panicked")?;
+        tokio::task::spawn_blocking(move || {
+            store::set_orchestrator(&path, Some(provider), &saved_model)
+        })
+        .await
+        .expect("the config writer panicked")?;
 
-        Ok(std::mem::replace(
-            &mut state.config.orchestrator.model,
-            model.to_owned(),
-        ))
+        let previous = RoleAssignment {
+            provider: current,
+            model: std::mem::replace(&mut state.config.orchestrator.model, model.to_owned()),
+        };
+        state.config.orchestrator.provider = provider;
+        Ok(previous)
     }
 
     /// Switches a mod on or off and saves it. Same order as
@@ -374,7 +402,7 @@ impl RuntimeManager {
         })
     }
 
-    /// Runs `request` on the orchestrator (always Anthropic, whatever
+    /// Runs `request` on the orchestrator (`orchestrator.provider`, whatever
     /// `allow_fallback` says). The request's `model` is replaced by
     /// `orchestrator.model`.
     pub async fn run_orchestrator(
@@ -384,7 +412,7 @@ impl RuntimeManager {
         let target = {
             let state = self.inner.state.read().await;
             request.model.clone_from(&state.config.orchestrator.model);
-            state.target(ProviderId::Anthropic)?
+            state.target(state.config.orchestrator.provider)?
         };
         self.execute(target, request).await
     }

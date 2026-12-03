@@ -13,7 +13,7 @@ use super::editor::ConfigEditor;
 use super::login::{LoginWizard, Method, Step};
 use super::slash::CommandInfo;
 use super::text::{approx_tokens, truncate, wrap};
-use crate::config::{ProviderId, Role};
+use crate::config::Role;
 
 const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 const MAX_INPUT_LINES: u16 = 6;
@@ -52,8 +52,13 @@ fn draw_header(frame: &mut Frame, app: &App, area: Rect) {
     let mut chips = vec![Span::raw(" ")];
     let mut used = 1;
     let orchestrator = (
-        "opus".to_owned(),
-        ProviderId::Anthropic,
+        if app.config.orchestrator.model.contains("opus") {
+            "opus"
+        } else {
+            "orch"
+        }
+        .to_owned(),
+        app.config.orchestrator.provider,
         app.config.orchestrator.model.clone(),
     );
     let roles = Role::ALL.into_iter().filter_map(|role| {

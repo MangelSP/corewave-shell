@@ -9,12 +9,17 @@
 # SECURITY: prefer `api_key_env` over `api_key`. This file is created with
 # owner-only permissions (0600) on Unix, but never commit it.
 
-# Claude is always the principal orchestrator: it plans, splits work, validates
-# results and delegates the heavy lifting to the subagents in [roles.*].
+# The principal orchestrator plans, splits work, validates results and
+# delegates the heavy lifting to the subagents in [roles.*]. Claude Opus is the
+# default. `provider` can be "anthropic" (API key), "claude_code" (the Claude
+# login already on this machine, no key) or another provider that can answer
+# with a plan; change it with `/model <provider> <model>`.
 [orchestrator]
+provider = "anthropic"
 model = "claude-opus-5-5"
-# Let Anthropic models also serve worker roles. This spends the subscription
-# quota the shell exists to protect, so it is off by default.
+# Let Anthropic models (API or Claude Code) also serve worker roles. This
+# spends the subscription quota the shell exists to protect, so it is off by
+# default.
 allow_fallback = false
 
 # --- Providers ---------------------------------------------------------------
@@ -47,6 +52,15 @@ base_url = "https://generativelanguage.googleapis.com/v1beta/openai"
 [providers.junie]
 enabled = false
 command = "junie"
+
+# Claude Code (`claude -p`), run headless with the Claude login you already
+# have, so there is no key here. cwsh only starts the binary: it never reads
+# Claude Code's credential files. Calls are text-only (no tools, settings, MCP
+# servers or saved session). Use it as the orchestrator with
+#   /model claude_code claude-opus-5-5
+[providers.claude_code]
+enabled = false
+command = "claude"
 
 # Local models. Disabled by default; requests are serialized (concurrency 1)
 # so a CPU-only server is not saturated.

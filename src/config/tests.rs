@@ -330,16 +330,58 @@ fn a_stored_key_never_leaves_the_file_world_readable() {
 }
 
 #[test]
-fn set_orchestrator_model_edits_in_place() {
+fn set_orchestrator_edits_in_place() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("config.toml");
     store::init(&path, false).unwrap();
 
-    store::set_orchestrator_model(&path, "claude-opus-5-6").unwrap();
-
+    store::set_orchestrator(&path, None, "claude-opus-5-6").unwrap();
     let loaded = store::load(&path, dir.path()).unwrap();
     assert_eq!(loaded.config.orchestrator.model, "claude-opus-5-6");
+    assert_eq!(loaded.config.orchestrator.provider, ProviderId::Anthropic);
+
+    store::set_orchestrator(&path, Some(ProviderId::ClaudeCode), "claude-opus-5-5").unwrap();
+    let loaded = store::load(&path, dir.path()).unwrap();
+    assert_eq!(loaded.config.orchestrator.provider, ProviderId::ClaudeCode);
     assert!(std::fs::read_to_string(&path).unwrap().starts_with('#'));
+}
+
+#[test]
+fn a_config_written_before_orchestrator_provider_existed_still_loads() {
+    let config = parse_config("[orchestrator]\nmodel = \"claude-opus-5-5\"\n", None).unwrap();
+    assert_eq!(config.orchestrator.provider, ProviderId::Anthropic);
+}
+
+#[test]
+fn claude_code_can_orchestrate_but_junie_cannot() {
+    let config = parse_config("[orchestrator]\nprovider = \"claude_code\"\n", None).unwrap();
+    assert_eq!(config.orchestrator.provider, ProviderId::ClaudeCode);
+
+    let err = parse_config("[orchestrator]\nprovider = \"junie\"\n", None).unwrap_err();
+    assert!(err.to_string().contains("cannot plan"), "{err}");
+}
+
+#[test]
+fn claude_code_worker_role_requires_the_same_opt_in_as_the_api() {
+    let text = r#"
+        [roles.coder]
+        provider = "claude_code"
+        model = "claude-sonnet-5-5"
+    "#;
+    let err = parse_config(text, None).unwrap_err();
+    assert!(err.to_string().contains("claude_code"), "{err}");
+    assert!(err.to_string().contains("allow_fallback"), "{err}");
+}
+
+#[test]
+fn a_disabled_orchestrator_provider_is_warned_about_by_name() {
+    let config = parse_config("[orchestrator]\nprovider = \"claude_code\"\n", None).unwrap();
+    assert!(
+        config
+            .warnings()
+            .iter()
+            .any(|w| w == "providers.claude_code is disabled; the orchestrator cannot run")
+    );
 }
 
 #[test]

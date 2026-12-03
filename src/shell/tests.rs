@@ -429,7 +429,10 @@ fn model_shows_the_table_or_changes_the_orchestrator() {
     let effects = send(&mut app, "/model claude-opus-5-6");
     assert_eq!(
         effects,
-        vec![Effect::SetOrchestratorModel("claude-opus-5-6".into())]
+        vec![Effect::SetOrchestrator {
+            provider: None,
+            model: "claude-opus-5-6".into()
+        }]
     );
 }
 
@@ -1083,4 +1086,15 @@ fn the_snapshot_type_is_cloneable_for_the_banner() {
     let snap: Snapshot = snapshot();
     let _ = BTreeMap::<ProviderId, String>::new();
     assert!(!views::banner(&snap, "test").is_empty());
+}
+
+#[test]
+fn the_orchestrator_problem_does_not_say_run_login_twice() {
+    let missing_key = "no API key for `anthropic` (run /login or set its api_key_env variable)";
+    let text = views::orchestrator_problem(ProviderId::Anthropic, missing_key);
+    assert_eq!(text.matches("/login").count(), 1, "{text}");
+
+    let disabled = "provider `claude_code` is disabled (enable it in the config)";
+    let text = views::orchestrator_problem(ProviderId::ClaudeCode, disabled);
+    assert!(text.contains("/model <provider> <model>"), "{text}");
 }

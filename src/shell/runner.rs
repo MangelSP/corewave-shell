@@ -87,16 +87,19 @@ impl Runner {
                     send_snapshot(&runtime, &sender).await;
                 });
             }
-            Effect::SetOrchestratorModel(model) => {
+            Effect::SetOrchestrator { provider, model } => {
                 tokio::spawn(async move {
-                    match runtime.set_orchestrator_model(&model).await {
-                        Ok(previous) => send(
-                            &sender,
-                            Msg::Info(format!(
-                                "The orchestrator now uses {} (was {previous}); saved.",
-                                model.trim()
-                            )),
-                        ),
+                    match runtime.set_orchestrator(provider, &model).await {
+                        Ok(previous) => {
+                            let now = runtime.orchestrator().await;
+                            send(
+                                &sender,
+                                Msg::Info(format!(
+                                    "The orchestrator now uses {}/{} (was {}/{}); saved.",
+                                    now.provider, now.model, previous.provider, previous.model
+                                )),
+                            );
+                        }
                         Err(error) => send(&sender, Msg::Failure(error.to_string())),
                     }
                     send_snapshot(&runtime, &sender).await;

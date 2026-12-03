@@ -5,15 +5,16 @@ manages local resources and protects your subscription quotas.
 
 The binary is called **`cwsh`**.
 
-> **Status: early development (Phase 4 of 4 done).** Configuration, providers,
-> role hot-swapping, the Claude Opus orchestrator, the interactive shell
-> (`/login`, slash commands, embedded config editor) and the skills and mods
-> loaders work today. Not built yet: an MCP client (see `/mcp`) and anything
-> beyond the roadmap below.
+> **Status: early development (Phases 1-4 done, Phase 5 in progress).**
+> Configuration, providers, role hot-swapping, the Claude Opus orchestrator,
+> the interactive shell (`/login`, slash commands, embedded config editor) and
+> the skills and mods loaders work today, and the orchestrator can run on your
+> existing Claude Code login instead of an API key. Not built yet: an MCP
+> client (see `/mcp`) and the rest of the roadmap below.
 
 ## Core idea
 
-**Claude Opus is always the principal orchestrator.** It plans, splits the work,
+**Claude Opus is the principal orchestrator by default.** It plans, splits the work,
 validates results and delegates the heavy lifting to interchangeable subagents
 that you can swap at runtime, without restarting the shell:
 
@@ -25,8 +26,32 @@ that you can swap at runtime, without restarting the shell:
 | `qa_tester`      | OpenAI / `gpt-4o`              |
 | `local_bg`       | Ollama / `qwen2.5-coder`       |
 
-Anthropic models are reserved for the orchestrator. They can also serve worker
-roles only if you opt in with `orchestrator.allow_fallback = true`.
+Anthropic models (the API or Claude Code) are reserved for the orchestrator.
+They can also serve worker roles only if you opt in with
+`orchestrator.allow_fallback = true`.
+
+### No API key? Use the Claude login you already have
+
+If `claude` (Claude Code) is installed and signed in, point the orchestrator at
+it. `cwsh` starts the official binary headless; it never reads Claude Code's
+credential files and does not pass `ANTHROPIC_*` variables.
+
+```toml
+[orchestrator]
+provider = "claude_code"
+model = "claude-opus-5-5"
+
+[providers.claude_code]
+enabled = true
+```
+
+or, inside the shell, enable it with `/config edit` and run
+`/model claude_code claude-opus-5-5`. Calls are text-only (no tools, settings
+files, MCP servers or saved session), so your global `CLAUDE.md` and hooks stay
+out of planning calls and nothing is added to your Claude Code history. They
+spend your Claude subscription, so keep `allow_fallback` off unless you want
+Claude Code to serve worker roles too. The orchestrator can also be OpenAI,
+Gemini or DeepSeek; Junie cannot (it edits files, it does not plan).
 
 ## Install
 
@@ -114,7 +139,7 @@ when its provider cannot run). Start with `/login` if nothing is connected yet.
 | `/login`                                    | Connect a provider: paste a key, or name the env var that holds it |
 | `/config`, `/config show`, `/config path`   | Where the config lives and its warnings / the config with keys masked |
 | `/config edit`                              | Edit `config.toml` in an embedded editor                 |
-| `/model`, `/model <name>`                   | Show every role's model / change the orchestrator's      |
+| `/model`, `/model [provider] <name>`        | Show every role's model / change the orchestrator's (and its provider) |
 | `/swap <role> <provider> <model>`           | Hot-swap a role's subagent and save it                   |
 | `/clear`, `/compact`                        | Forget the conversation / have Opus summarize it         |
 | `/context`, `/cost`                         | Conversation sent along with each goal / calls and tokens per provider |
@@ -209,7 +234,8 @@ src/
   commands.rs       `roles`, `swap` and `run`
   config/           typed schema, validation, secrets, paths, file store
   providers/        anthropic, openai_compat (DeepSeek, OpenAI, Gemini,
-                    Ollama), junie_cli
+                    Ollama), junie_cli and claude_code (subprocesses, sharing
+                    cli_agent)
   runtime/          RuntimeManager: hot-swap, semaphores, workspace locks
   orchestrator/     Claude Opus planning, delegation and validation
   shell/            ratatui TUI: app state (no I/O), ui, runner, slash

@@ -21,16 +21,18 @@ pub enum ProviderId {
     Openai,
     Gemini,
     Junie,
+    ClaudeCode,
     Ollama,
 }
 
 impl ProviderId {
-    pub const ALL: [ProviderId; 6] = [
+    pub const ALL: [ProviderId; 7] = [
         Self::Anthropic,
         Self::Deepseek,
         Self::Openai,
         Self::Gemini,
         Self::Junie,
+        Self::ClaudeCode,
         Self::Ollama,
     ];
 
@@ -41,8 +43,23 @@ impl ProviderId {
             Self::Openai => "openai",
             Self::Gemini => "gemini",
             Self::Junie => "junie",
+            Self::ClaudeCode => "claude_code",
             Self::Ollama => "ollama",
         }
+    }
+
+    /// True when a call spends the user's Anthropic quota (the API or the
+    /// Claude login behind Claude Code). Those are reserved for the
+    /// orchestrator unless `orchestrator.allow_fallback` is set.
+    pub fn spends_anthropic_quota(self) -> bool {
+        matches!(self, Self::Anthropic | Self::ClaudeCode)
+    }
+
+    /// Whether this provider can plan and review as the orchestrator. Junie
+    /// is an agent that edits files, not something that answers with a JSON
+    /// plan.
+    pub fn can_orchestrate(self) -> bool {
+        self != Self::Junie
     }
 
     /// True for HTTP providers that authenticate with an API key.
@@ -136,20 +153,24 @@ impl FromStr for Role {
     }
 }
 
-/// The principal orchestrator. Its provider is always Anthropic by design,
-/// so only the model and the fallback policy are configurable.
+/// The principal orchestrator: Claude Opus through the Anthropic API unless
+/// the user points it elsewhere (for example at `claude_code`, to use the
+/// Claude login already on the machine).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct OrchestratorConfig {
+    pub provider: ProviderId,
     pub model: String,
-    /// Allow Anthropic models to also serve worker roles (spends the
-    /// subscription quota the shell is meant to protect). Off by default.
+    /// Allow Anthropic models (API or Claude Code) to also serve worker roles
+    /// (spends the subscription quota the shell is meant to protect). Off by
+    /// default.
     pub allow_fallback: bool,
 }
 
 impl Default for OrchestratorConfig {
     fn default() -> Self {
         Self {
+            provider: ProviderId::Anthropic,
             model: DEFAULT_ORCHESTRATOR_MODEL.to_owned(),
             allow_fallback: false,
         }
@@ -304,6 +325,13 @@ fn default_providers() -> BTreeMap<ProviderId, ProviderConfig> {
             },
         ),
         (
+            ProviderId::ClaudeCode,
+            ProviderConfig {
+                command: Some("claude".to_owned()),
+                ..ProviderConfig::default()
+            },
+        ),
+        (
             ProviderId::Ollama,
             ProviderConfig {
                 base_url: Some("http://localhost:11434".to_owned()),
@@ -359,6 +387,13 @@ impl Config {
         if self.orchestrator.model.trim().is_empty() {
             problems.push("orchestrator.model must not be empty".to_owned());
         }
+        if !self.orchestrator.provider.can_orchestrate() {
+            problems.push(format!(
+                "orchestrator.provider cannot be `{}`: it edits files and cannot plan; \
+                 use anthropic, claude_code, openai, gemini or deepseek",
+                self.orchestrator.provider
+            ));
+        }
 
         for (id, provider) in &self.providers {
             if provider.max_concurrency == Some(0) {
@@ -370,10 +405,11 @@ impl Config {
             if assignment.model.trim().is_empty() {
                 problems.push(format!("roles.{role}.model must not be empty"));
             }
-            if assignment.provider == ProviderId::Anthropic && !self.orchestrator.allow_fallback {
+            if assignment.provider.spends_anthropic_quota() && !self.orchestrator.allow_fallback {
                 problems.push(format!(
-                    "roles.{role} uses anthropic, which is reserved for the orchestrator; \
-                     set orchestrator.allow_fallback = true to allow it"
+                    "roles.{role} uses {}, which is reserved for the orchestrator; \
+                     set orchestrator.allow_fallback = true to allow it",
+                    assignment.provider
                 ));
             }
         }
@@ -389,10 +425,15 @@ impl Config {
     pub fn warnings(&self) -> Vec<String> {
         let mut warnings = Vec::new();
 
-        if let Some(anthropic) = self.providers.get(&ProviderId::Anthropic)
-            && !anthropic.enabled
+        let orchestrator = self.orchestrator.provider;
+        if self
+            .providers
+            .get(&orchestrator)
+            .is_some_and(|provider| !provider.enabled)
         {
-            warnings.push("providers.anthropic is disabled; the orchestrator cannot run".into());
+            warnings.push(format!(
+                "providers.{orchestrator} is disabled; the orchestrator cannot run"
+            ));
         }
 
         for (id, provider) in &self.providers {

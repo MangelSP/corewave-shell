@@ -128,10 +128,18 @@ pub fn set_role(
     })
 }
 
-/// Changes `orchestrator.model`, with the same guarantees as [`set_role`].
-pub fn set_orchestrator_model(path: &Path, model: &str) -> Result<(), ConfigError> {
+/// Changes `orchestrator.model`, and `orchestrator.provider` when one is
+/// given, with the same guarantees as [`set_role`].
+pub fn set_orchestrator(
+    path: &Path,
+    provider: Option<ProviderId>,
+    model: &str,
+) -> Result<(), ConfigError> {
     update(path, |doc| {
         let table = child_table(doc.as_table_mut(), "orchestrator", "orchestrator", false)?;
+        if let Some(provider) = provider {
+            set_string(table, "provider", provider.as_str());
+        }
         set_string(table, "model", model);
         Ok(())
     })
