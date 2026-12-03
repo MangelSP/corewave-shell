@@ -1,0 +1,235 @@
+# corewave-shell
+
+An interactive terminal shell, written in Rust, that orchestrates several AIs,
+manages local resources and protects your subscription quotas.
+
+The binary is called **`cwsh`**.
+
+> **Status: early development (Phase 4 of 4 done).** Configuration, providers,
+> role hot-swapping, the Claude Opus orchestrator, the interactive shell
+> (`/login`, slash commands, embedded config editor) and the skills and mods
+> loaders work today. Not built yet: an MCP client (see `/mcp`) and anything
+> beyond the roadmap below.
+
+## Core idea
+
+**Claude Opus is always the principal orchestrator.** It plans, splits the work,
+validates results and delegates the heavy lifting to interchangeable subagents
+that you can swap at runtime, without restarting the shell:
+
+| Role             | Default provider / model       |
+| ---------------- | ------------------------------ |
+| `coder`          | DeepSeek / `deepseek-chat`     |
+| `architect`      | DeepSeek / `deepseek-reasoner` |
+| `blender_script` | JetBrains Junie CLI            |
+| `qa_tester`      | OpenAI / `gpt-4o`              |
+| `local_bg`       | Ollama / `qwen2.5-coder`       |
+
+Anthropic models are reserved for the orchestrator. They can also serve worker
+roles only if you opt in with `orchestrator.allow_fallback = true`.
+
+## Install
+
+Requires a stable Rust toolchain (1.88+) and a C compiler (the TLS stack
+builds `aws-lc`; on macOS the Xcode Command Line Tools are enough).
+
+```bash
+git clone <this-repository-url>
+cd corewave-shell
+cargo install --path .
+```
+
+## Quick start
+
+```bash
+cwsh config init     # write ~/.config/corewave-shell/config.toml
+cwsh config check    # validate it and show warnings
+cwsh config show     # print the effective config (API keys masked)
+cwsh roles           # who serves each role, and whether it is ready
+cwsh swap coder openai gpt-4o      # hot-swap a subagent (saved to config.toml)
+cwsh run "add a --verbose flag"    # Opus plans, delegates, validates
+cwsh                 # start the interactive shell
+```
+
+`cwsh run` needs `ANTHROPIC_API_KEY` for the orchestrator plus at least the
+providers behind the roles Opus decides to use. Progress goes to stderr and the
+final answer to stdout, so it composes with pipes.
+
+Prefer environment variables for credentials: each provider has an
+`api_key_env` setting (for example `ANTHROPIC_API_KEY`). An inline `api_key` is
+also supported; the file is created with owner-only permissions (`0600`) on
+Unix. Never commit your `config.toml`.
+
+## Configuration
+
+| File                                  | Purpose                                      |
+| ------------------------------------- | -------------------------------------------- |
+| `~/.config/corewave-shell/config.toml` | Global configuration                         |
+| `.corewave.toml` (project, any parent) | Per-project overrides of `[roles.*]` only    |
+
+The global path can be changed with `--config <path>`, `CWSH_CONFIG_DIR` or
+`XDG_CONFIG_HOME`. A project file is limited to roles on purpose: a repository
+you just cloned must not be able to redirect provider URLs or read your keys.
+
+See [`assets/config.default.toml`](assets/config.default.toml) for the fully
+commented default.
+
+Local AI (Ollama / Qwen) is configured but **disabled by default**, and its
+requests are serialized so a CPU-only server is never saturated.
+
+## Commands
+
+CLI subcommands available now:
+
+| Command                 | Description                                   |
+| ----------------------- | --------------------------------------------- |
+| `cwsh config path`      | Print the global config path                  |
+| `cwsh config init`      | Create the default config (`--force` to overwrite) |
+| `cwsh config check`     | Validate and report warnings                  |
+| `cwsh config show`      | Print the effective config, keys masked       |
+| `cwsh roles`            | Show provider, model and readiness per role   |
+| `cwsh swap <role> <provider> <model>` | Hot-swap a role and save it (comments in `config.toml` are kept) |
+| `cwsh run <goal>`       | Plan with Opus, run the tasks, validate       |
+
+## The interactive shell
+
+Run `cwsh` with no arguments. Type a goal and press Enter: Opus plans it, hands
+the pieces to your subagents and checks the result, with live progress on
+screen. The top of the screen shows who serves each role (green when ready, red
+when its provider cannot run). Start with `/login` if nothing is connected yet.
+
+| Key                    | Does                                                  |
+| ---------------------- | ----------------------------------------------------- |
+| `Enter`                | Send                                                  |
+| `Alt+Enter`, `Ctrl+J`  | New line (`Ctrl+J` works in every terminal)           |
+| `/` then `Tab`         | Complete a command (`Up`/`Down` choose)               |
+| `Up` / `Down`          | Earlier lines you sent                                |
+| `PgUp` / `PgDn`, `Esc` | Scroll the conversation / jump back to the bottom     |
+| `Ctrl+C`               | Cancel the running goal; clear the input; quit (twice)|
+| `Ctrl+D`               | Quit from an empty input                              |
+
+| Command                                     | Description                                              |
+| ------------------------------------------- | -------------------------------------------------------- |
+| `/help`                                     | List commands and shortcuts                              |
+| `/login`                                    | Connect a provider: paste a key, or name the env var that holds it |
+| `/config`, `/config show`, `/config path`   | Where the config lives and its warnings / the config with keys masked |
+| `/config edit`                              | Edit `config.toml` in an embedded editor                 |
+| `/model`, `/model <name>`                   | Show every role's model / change the orchestrator's      |
+| `/swap <role> <provider> <model>`           | Hot-swap a role's subagent and save it                   |
+| `/clear`, `/compact`                        | Forget the conversation / have Opus summarize it         |
+| `/context`, `/cost`                         | Conversation sent along with each goal / calls and tokens per provider |
+| `/skills`, `/skills run <name> [args]`      | List skills / run one as a goal                          |
+| `/mods`, `/mods toggle <name>`              | List mods / switch one on or off (saved)                 |
+| `/mcp`                                      | List the MCP servers in your config (no client yet, so nothing is started) |
+| `/quit`                                     | Leave                                                    |
+
+Things worth knowing:
+
+- **`/login` and your keys.** A pasted key is hidden on screen, never echoed
+  into the conversation, and saved to `config.toml` (owner-only, your comments
+  are kept). Prefer "read it from an environment variable" when you can: then
+  nothing secret is stored.
+- **Conversation memory.** Every goal runs on its own; the shell sends the
+  earlier goals and answers along as context, capped at about 4,000 tokens.
+  `/context` shows how much, `/compact` has Opus condense it, `/clear` drops it.
+- **`/config edit`.** `Ctrl+S` validates the whole file first. Invalid text is
+  never written: the error is shown and the cursor jumps to the problem.
+  `Ctrl+U` / `Ctrl+R` undo and redo. If your config is already broken when you
+  start `cwsh`, the editor opens straight away so you can fix it.
+- **Hot-swap while working.** `/swap`, `/model` and `/login` apply immediately.
+  A call already in flight finishes on the provider it started with.
+- **Cancelling** (`Ctrl+C`) stops waiting for the goal and drops its in-flight
+  calls; tokens already spent still show in `/cost`.
+
+## Skills and mods
+
+Both are plain Markdown files you write, kept next to your config
+(`~/.config/corewave-shell/skills/` and `.../mods/`; `skills.dir` and
+`mods.dir` override them). Each is either `<name>/SKILL.md` (or `MOD.md`) or
+just `<name>.md`. Names are lowercase letters, digits, `-` and `_`. An optional
+frontmatter block can start the file:
+
+```markdown
+---
+description: One line shown in the listing
+---
+The text.
+```
+
+**Skills** are reusable goals. `/skills run review src/lib.rs` sends the text
+of `skills/review.md` to the orchestrator. A `{{args}}` marker in the text is
+replaced by what follows the name; without one the arguments are appended.
+
+**Mods** are standing instructions, for example "write the failing test first".
+They are all off until `/mods toggle <name>` switches one on (the choice is
+saved under `[mods.enabled]`). While on, the text is added to the prompts of
+the orchestrator and of the subagents. A `roles: coder, qa_tester` line in the
+frontmatter limits which subagents get it; the orchestrator always does. Mods
+are read again for every goal, so an edit applies at once, and one that is on
+but cannot be loaded is reported instead of silently dropped. `cwsh run` uses
+them too.
+
+Safety:
+
+- A mod is only text: it runs nothing. But models follow it and some
+  subagents edit files, so **read a mod before enabling it**, especially one you
+  downloaded.
+- They are read only from your own config directory. A project's
+  `.corewave.toml` cannot add or enable any.
+- Symlinks are not followed, files over 64 KiB and non-UTF-8 files are skipped,
+  and a file that cannot be used is listed under "Skipped" without hiding the
+  rest.
+
+## How `cwsh run` works
+
+1. **Plan.** Claude Opus splits the goal into at most 12 tasks, each for one
+   role, with dependencies. A malformed plan is sent back once to be repaired;
+   a cyclic or unknown-role plan is rejected.
+2. **Execute.** Independent tasks run in parallel on whoever currently serves
+   the role. A task whose dependency failed is skipped.
+3. **Validate.** Opus reviews the results. It may send work back **once**
+   (each round spends quota); then the final answer is printed.
+
+Safety rails:
+
+- Subagent output reaches Opus wrapped in `<result>` tags and flagged as
+  untrusted data, so a poisoned file cannot give Opus orders.
+- Each provider has a concurrency limit (Ollama and Junie default to 1). Junie
+  also takes a per-directory lock, so two agents never edit the same project.
+- Junie runs with a minimal environment: your other providers' API keys are
+  not passed to it.
+- Anthropic is refused for worker roles unless `orchestrator.allow_fallback`
+  is true.
+
+## Architecture
+
+```
+src/
+  main.rs, cli.rs   CLI entry point (clap)
+  commands.rs       `roles`, `swap` and `run`
+  config/           typed schema, validation, secrets, paths, file store
+  providers/        anthropic, openai_compat (DeepSeek, OpenAI, Gemini,
+                    Ollama), junie_cli
+  runtime/          RuntimeManager: hot-swap, semaphores, workspace locks
+  orchestrator/     Claude Opus planning, delegation and validation
+  shell/            ratatui TUI: app state (no I/O), ui, runner, slash
+                    commands, /login wizard, config editor
+  extension.rs      shared reader for skills and mods (frontmatter, limits)
+  skills/, mods/    `/skills` prompt templates, `/mods` standing instructions
+```
+
+## Roadmap
+
+1. **Phase 1:** project skeleton, open-source files, configuration system. *(done)*
+2. **Phase 2:** providers, `RuntimeManager` with hot-swap, Opus orchestrator. *(done)*
+3. **Phase 3:** interactive TUI shell, `/login`, slash commands, embedded editor. *(done)*
+4. **Phase 4:** skills and mods loaders, full test coverage. *(done)*
+
+## Contributing
+
+Pull requests are welcome; the maintainer reviews and approves every PR before
+merge. See [CONTRIBUTING.md](CONTRIBUTING.md).
+
+## License
+
+[MIT](LICENSE)
