@@ -48,11 +48,13 @@ tested on (Google no longer supports that client for individual accounts and
 points to Antigravity), and Codex could not be checked against a successful
 answer there. Both are easy to add once they can be verified.
 
-**Antigravity** (`agy`) runs headless in plan mode (it answers without editing
-files) with its own sign-in. Two caveats: every call carries a large fixed
-context of its own (about 40k tokens for a one-word answer, visible in
-`/cost`), and the prompt travels as a command-line argument, so a prompt over
-about 100 KB is refused with a clear error.
+**Antigravity** (`agy`) runs headless with its own sign-in: when serving a role
+with a workspace, it runs in the project directory (`--mode accept-edits
+--dangerously-skip-permissions`) so it can read and edit files; without a
+workspace, it falls back to `--mode plan` (text-only). Two caveats: every call
+carries a large fixed context of its own (about 40k tokens for a one-word
+answer, visible in `/cost`), and the prompt travels as a command-line argument,
+so a prompt over about 100 KB is refused with a clear error.
 
 If `claude` (Claude Code) is installed and signed in, point the orchestrator at
 it. `cwsh` starts the official binary headless; it never reads Claude Code's

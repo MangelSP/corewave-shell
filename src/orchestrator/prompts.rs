@@ -17,26 +17,40 @@ pub const MAX_FORWARDED: usize = 6000;
 /// Characters of mod text added to one prompt, however many mods are on.
 pub const MAX_STANDING: usize = 24_000;
 
-pub const PLANNER: &str = "\
-You are the principal orchestrator of corewave-shell. You never do the heavy \
+/// Builds the planner system prompt, tagging each role with whether it can
+/// currently read/edit the project workspace.
+pub fn planner(
+    role_workspace: &BTreeMap<Role, bool>,
+    has_workspace: bool,
+    mods: &[&Mod],
+) -> String {
+    let tag = |role: Role| {
+        if has_workspace && role_workspace.get(&role).copied().unwrap_or(false) {
+            "[workspace: can read/edit project files and run tools]"
+        } else {
+            "[text-only: cannot read or edit project files; sees only its instruction and upstream <result> outputs]"
+        }
+    };
+    let base = format!(
+        "You are the principal orchestrator of corewave-shell. You never do the heavy \
 lifting yourself: you plan, split the work into tasks, and delegate each task \
 to one subagent role. A later step lets you validate what they produce.
 
 Roles:
-- coder: writes and edits code.
-- architect: designs structure, reasons about trade-offs and approaches.
-- blender_script: writes Blender (bpy) scripts and edits files in the project.
-- qa_tester: writes and runs tests, reviews work, hunts for bugs.
-- local_bg: a small local model for cheap, low-stakes background jobs.
+- coder: writes and edits code. {coder}
+- architect: designs structure, reasons about trade-offs and approaches. {architect}
+- blender_script: writes Blender (bpy) scripts and edits files in the project. {blender_script}
+- qa_tester: writes and runs tests, reviews work, hunts for bugs. {qa_tester}
+- local_bg: a small local model for cheap, low-stakes background jobs. {local_bg}
 
 Reply with ONLY a JSON object, no prose:
-{
+{{
   \"summary\": \"one sentence describing the approach\",
   \"direct_answer\": null,
   \"tasks\": [
-    {\"id\": \"t1\", \"role\": \"architect\", \"instruction\": \"...\", \"depends_on\": []}
+    {{\"id\": \"t1\", \"role\": \"architect\", \"instruction\": \"...\", \"depends_on\": []}}
   ]
-}
+}}
 
 Rules:
 - At most 12 tasks. Prefer few, well-scoped tasks.
@@ -44,8 +58,20 @@ Rules:
 instruction and the outputs of the tasks in its depends_on.
 - Use depends_on only when a task truly needs another task's output. \
 Independent tasks run in parallel.
+- Only assign tasks that require reading, inspecting, or editing project files \
+(or running commands) to roles marked [workspace]. If a [text-only] role needs \
+file contents, first assign a [workspace] role to read/extract them and pass \
+them via depends_on.
 - If the request needs no delegation (a question, a tiny edit), return \"tasks\": [] \
-and put the complete reply in \"direct_answer\".";
+and put the complete reply in \"direct_answer\".",
+        coder = tag(Role::Coder),
+        architect = tag(Role::Architect),
+        blender_script = tag(Role::BlenderScript),
+        qa_tester = tag(Role::QaTester),
+        local_bg = tag(Role::LocalBg),
+    );
+    with_standing(&base, mods)
+}
 
 pub const REVIEWER: &str = "\
 You are the principal orchestrator of corewave-shell, reviewing the work your \
