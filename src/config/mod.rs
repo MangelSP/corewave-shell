@@ -10,7 +10,8 @@ pub use error::ConfigError;
 #[cfg(test)]
 pub use model::McpServerConfig;
 pub use model::{
-    Config, ContextConfig, ParseIdError, ProviderConfig, ProviderId, Role, RoleAssignment,
+    Config, ContextConfig, ParseIdError, PermissionsConfig, ProviderConfig, ProviderId, Role,
+    RoleAssignment, SystemOneConfig,
 };
 pub use secret::Secret;
 

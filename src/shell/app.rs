@@ -18,12 +18,17 @@ use super::editor::{self, ConfigEditor};
 use super::login::{self, LoginWizard, Submission};
 use super::picker::{self, ModelPicker, Target};
 use super::slash::{
-    self, Command, CommandInfo, ConfigAction, DetectAction, ModsAction, SkillsAction,
+    self, Command, CommandInfo, ConfigAction, DetectAction, ModsAction, PermissionsAction,
+    SkillsAction,
 };
 use super::views;
 use crate::commands::describe;
 use crate::config::{Config, ProviderId, Role};
 use crate::orchestrator::{self, Report};
+use crate::policy::intent::IntentOutcome;
+use crate::policy::{
+    ActionCategory, InteractionMode, PermissionMode, PolicyDecision, PolicyEngine,
+};
 use crate::runtime::ProviderUsage;
 use crate::runtime::context::{self, Window};
 
@@ -121,6 +126,12 @@ pub enum Msg {
         label: String,
         prompt: String,
     },
+    /// Intent classification finished for an `Auto` prompt.
+    Classified {
+        label: String,
+        prompt: String,
+        outcome: IntentOutcome,
+    },
     Info(String),
     Failure(String),
 }
@@ -128,8 +139,15 @@ pub enum Msg {
 /// Work for the outside world, decided by the app and done by the runner.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Effect {
+    ClassifyAndRun {
+        label: String,
+        prompt: String,
+        raw_input: String,
+    },
     RunGoal {
         prompt: String,
+        mode: InteractionMode,
+        allow_workspace_write: bool,
     },
     CancelTask,
     Swap {
@@ -167,12 +185,21 @@ pub enum DetectMode {
     Apply,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PendingExecution {
+    label: String,
+    prompt: String,
+    mode: InteractionMode,
+}
+
 pub struct App {
     pub ctx: ShellContext,
     pub config: Config,
     pub unavailable: BTreeMap<ProviderId, String>,
     pub usage: BTreeMap<ProviderId, ProviderUsage>,
     pub mode: Mode,
+    pub interaction_mode: InteractionMode,
+    pub permission_mode: PermissionMode,
     pub transcript: Vec<Entry>,
     pub input: TextArea<'static>,
     /// Lines the transcript is scrolled up from the bottom.
@@ -189,17 +216,22 @@ pub struct App {
     quit_armed: bool,
     /// The goal being worked on, saved to the conversation when it finishes.
     pending_goal: Option<String>,
+    pending_confirmation: Option<PendingExecution>,
 }
 
 impl App {
     pub fn new(ctx: ShellContext, snapshot: Snapshot) -> Self {
         let transcript = views::banner(&snapshot, ctx.version);
+        let interaction_mode = snapshot.config.interaction.default_mode;
+        let permission_mode = snapshot.config.permissions.default_mode;
         Self {
             ctx,
             config: snapshot.config,
             unavailable: snapshot.unavailable,
             usage: snapshot.usage,
             mode: Mode::Chat,
+            interaction_mode,
+            permission_mode,
             transcript,
             input: new_input(),
             scroll: 0,
@@ -213,6 +245,7 @@ impl App {
             history_draft: String::new(),
             quit_armed: false,
             pending_goal: None,
+            pending_confirmation: None,
         }
     }
 
@@ -302,6 +335,11 @@ impl App {
                 Vec::new()
             }
             Msg::SkillReady { label, prompt } => self.start_run(label, &prompt),
+            Msg::Classified {
+                label,
+                prompt,
+                outcome,
+            } => self.on_classified(label, prompt, outcome),
             Msg::Info(text) => {
                 self.push(Entry::system(text));
                 Vec::new()
@@ -600,6 +638,25 @@ impl App {
                     Vec::new()
                 }
             }
+        } else if let Some(pending) = self.pending_confirmation.take() {
+            if matches!(
+                line.to_ascii_lowercase().as_str(),
+                "y" | "yes" | "s" | "si" | "sí"
+            ) {
+                self.pending_goal = Some(pending.label);
+                self.busy = Some(Busy {
+                    label: "Starting...".to_owned(),
+                    since: Instant::now(),
+                });
+                vec![Effect::RunGoal {
+                    prompt: pending.prompt,
+                    mode: pending.mode,
+                    allow_workspace_write: true,
+                }]
+            } else {
+                self.push(Entry::system("Action cancelled."));
+                Vec::new()
+            }
         } else {
             self.start_goal(line)
         }
@@ -670,12 +727,112 @@ impl App {
         let prompt = self
             .conversation
             .compose(text, self.history_budget_chars(text));
+        if self.interaction_mode == InteractionMode::Auto {
+            self.pending_goal = Some(label.clone());
+            self.busy = Some(Busy {
+                label: "Classifying intent...".to_owned(),
+                since: Instant::now(),
+            });
+            return vec![Effect::ClassifyAndRun {
+                label,
+                prompt,
+                raw_input: text.to_owned(),
+            }];
+        }
+        self.dispatch_mode(label, prompt, self.interaction_mode, false)
+    }
+
+    fn on_classified(
+        &mut self,
+        label: String,
+        prompt: String,
+        outcome: IntentOutcome,
+    ) -> Vec<Effect> {
+        // Ignore if cancelled while classifying.
+        if self.pending_goal.is_none() {
+            return Vec::new();
+        }
+        match outcome {
+            IntentOutcome::Ambiguous { prompt: question } => {
+                self.busy = None;
+                self.pending_goal = None;
+                self.push(Entry::system(question));
+                Vec::new()
+            }
+            IntentOutcome::Resolved {
+                mode, high_risk, ..
+            } => self.dispatch_mode(label, prompt, mode, high_risk),
+        }
+    }
+
+    fn dispatch_mode(
+        &mut self,
+        label: String,
+        prompt: String,
+        resolved_mode: InteractionMode,
+        high_risk: bool,
+    ) -> Vec<Effect> {
+        let policy = PolicyEngine::new(self.permission_mode, self.config.permissions.clone());
+        if high_risk {
+            match policy.evaluate(resolved_mode, ActionCategory::HighRisk) {
+                PolicyDecision::Deny { reason } => {
+                    self.busy = None;
+                    self.pending_goal = None;
+                    self.push(Entry::error(format!("Blocked: {reason}")));
+                    return Vec::new();
+                }
+                PolicyDecision::RequireConfirmation { reason } => {
+                    self.busy = None;
+                    self.pending_goal = None;
+                    self.pending_confirmation = Some(PendingExecution {
+                        label,
+                        prompt,
+                        mode: resolved_mode,
+                    });
+                    self.push(Entry::system(format!("{reason}\nProceed? [y/N]")));
+                    return Vec::new();
+                }
+                PolicyDecision::Allow => {}
+            }
+        }
+
+        let allow_workspace_write = if resolved_mode == InteractionMode::Execute {
+            match policy.allows_workspace_write(resolved_mode) {
+                PolicyDecision::Allow => true,
+                PolicyDecision::RequireConfirmation { reason } => {
+                    self.busy = None;
+                    self.pending_goal = None;
+                    self.pending_confirmation = Some(PendingExecution {
+                        label,
+                        prompt,
+                        mode: resolved_mode,
+                    });
+                    self.push(Entry::system(format!(
+                        "{reason}\nProceed with workspace write access? [y/N]"
+                    )));
+                    return Vec::new();
+                }
+                PolicyDecision::Deny { reason } => {
+                    self.push(Entry::system(format!(
+                        "{reason} Running without workspace write access."
+                    )));
+                    false
+                }
+            }
+        } else {
+            false
+        };
+
         self.pending_goal = Some(label);
         self.busy = Some(Busy {
-            label: "Starting...".to_owned(),
+            label: format!("Running ({resolved_mode})..."),
             since: Instant::now(),
         });
-        vec![Effect::RunGoal { prompt }]
+        vec![Effect::RunGoal {
+            prompt,
+            mode: resolved_mode,
+            allow_workspace_write,
+        }]
     }
 
     fn on_run_finished(&mut self, result: Result<Box<Report>, String>) -> Vec<Effect> {
@@ -792,6 +949,43 @@ impl App {
                 DetectAction::Apply => DetectMode::Apply,
             })],
             Command::Mcp => self.say(views::mcp(&self.config)),
+            Command::Mode(None) => self.say(format!(
+                "Interaction mode: `{}` (permissions: `{}`).",
+                self.interaction_mode, self.permission_mode
+            )),
+            Command::Mode(Some(mode)) => {
+                self.interaction_mode = mode;
+                self.say(format!("Interaction mode set to `{mode}`."))
+            }
+            Command::Permissions(PermissionsAction::Status) => self.say(format!(
+                "Permissions: `{}` (interaction: `{}`; workspace_write={}, command_execution={}, delete_files={}).",
+                self.permission_mode,
+                self.interaction_mode,
+                self.config.permissions.policy.workspace_write,
+                self.config.permissions.policy.command_execution,
+                self.config.permissions.policy.delete_files,
+            )),
+            Command::Permissions(PermissionsAction::Set(perm)) => {
+                self.permission_mode = perm;
+                self.say(format!("Permission mode set to `{perm}`."))
+            }
+            Command::Permissions(PermissionsAction::Reset) => {
+                self.interaction_mode = InteractionMode::Auto;
+                self.permission_mode = PermissionMode::Ask;
+                self.pending_confirmation = None;
+                self.say("Reset interaction mode to `auto` and permissions to `ask`.".to_owned())
+            }
+            Command::Cancel => {
+                self.pending_confirmation = None;
+                if self.busy.is_some() {
+                    self.busy = None;
+                    self.pending_goal = None;
+                    self.push(Entry::system("Cancelled active task."));
+                    vec![Effect::CancelTask]
+                } else {
+                    self.say("Nothing running to cancel.".to_owned())
+                }
+            }
             Command::Quit => {
                 self.should_quit = true;
                 Vec::new()

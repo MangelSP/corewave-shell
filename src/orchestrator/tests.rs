@@ -662,3 +662,40 @@ async fn planner_marks_all_roles_text_only_when_no_workspace_is_given() {
         "{system}"
     );
 }
+
+#[tokio::test]
+async fn chat_research_and_plan_modes_never_spawn_workers() {
+    for mode in [
+        InteractionMode::Chat,
+        InteractionMode::Research,
+        InteractionMode::Plan,
+    ] {
+        let h = harness(&["direct response"], echo());
+        let report = Orchestrator::new(h.runtime.clone())
+            .run_mode("Hola", Some(h._dir.path().to_path_buf()), mode, false)
+            .await
+            .unwrap();
+
+        assert_eq!(report.answer, "direct response");
+        assert!(report.outcomes.is_empty(), "mode={mode}");
+        assert!(h.deepseek.calls().is_empty(), "mode={mode}");
+        assert!(h.openai.calls().is_empty(), "mode={mode}");
+    }
+}
+
+#[tokio::test]
+async fn execute_mode_without_write_permission_strips_workspace_from_workers() {
+    let h = harness(&[TWO_STEPS, APPROVED], echo());
+    let report = Orchestrator::new(h.runtime.clone())
+        .run_mode(
+            "check code",
+            Some(h._dir.path().to_path_buf()),
+            InteractionMode::Execute,
+            false,
+        )
+        .await
+        .unwrap();
+
+    assert!(report.approved());
+    assert!(h.deepseek.calls()[0].workspace.is_none());
+}

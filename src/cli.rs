@@ -5,6 +5,7 @@ use std::path::PathBuf;
 use clap::{Parser, Subcommand};
 
 use crate::config::{ProviderId, Role};
+use crate::policy::{InteractionMode, PermissionMode};
 
 #[derive(Debug, Parser)]
 #[command(
@@ -16,6 +17,14 @@ pub struct Cli {
     /// Use this config file instead of ~/.config/corewave-shell/config.toml
     #[arg(long, global = true, value_name = "PATH")]
     pub config: Option<PathBuf>,
+
+    /// Interaction mode: chat, research, plan, execute, or auto
+    #[arg(long, global = true, value_enum)]
+    pub mode: Option<InteractionMode>,
+
+    /// Permission profile: ask, auto, plan, or skip
+    #[arg(long, global = true, value_enum)]
+    pub permissions: Option<PermissionMode>,
 
     #[command(subcommand)]
     pub command: Option<Command>,

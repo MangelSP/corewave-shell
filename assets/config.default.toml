@@ -51,6 +51,45 @@ enabled = false
 # [failover.chains]
 # coder = [{ provider = "openai", model = "gpt-4o" }]
 
+# --- Interaction & Permissions -----------------------------------------------
+[interaction]
+default_mode = "auto"
+ask_when_ambiguous = true
+
+[permissions]
+default_mode = "ask"
+
+[permissions.policy]
+read_workspace = true
+research = true
+workspace_write = false
+command_execution = false
+external_upload = false
+install_dependencies = false
+delete_files = false
+privileged_commands = false
+
+[permissions.skip]
+scope = "session"
+allow_read = true
+allow_tests = false
+allow_workspace_write = false
+
+[permissions.confirmation]
+require_for_installation = true
+require_for_deletion = true
+require_for_external_upload = true
+require_for_global_changes = true
+
+# --- TypeSafe AI System One (Jev) --------------------------------------------
+# Fast, typed decision layer (`jev-latest`) for intent routing & risk gating.
+[system_one]
+enabled = false
+api_key_env = "TYPESAFE_API_KEY"
+base_url = "https://api.typesafe.ai"
+model = "jev-latest"
+timeout_secs = 15
+
 # --- Providers ---------------------------------------------------------------
 
 [providers.anthropic]

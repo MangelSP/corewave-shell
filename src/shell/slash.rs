@@ -3,6 +3,7 @@
 use thiserror::Error;
 
 use crate::config::{ParseIdError, ProviderId, Role};
+use crate::policy::{InteractionMode, PermissionMode};
 
 /// One line of `/help` and one entry of the completion popup.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -74,6 +75,22 @@ pub const COMMANDS: &[CommandInfo] = &[
         "Find the AI tools installed here, or enable the ones cwsh can use",
     ),
     info("mcp", "/mcp", "List configured MCP servers"),
+    info("chat", "/chat", "Switch to normal conversation mode"),
+    info("research", "/research", "Switch to read-only research mode"),
+    info("plan", "/plan", "Switch to read-only planning mode"),
+    info("execute", "/execute", "Switch to task execution mode"),
+    info("auto", "/auto", "Switch to automatic intent mode"),
+    info(
+        "mode",
+        "/mode [chat|research|plan|execute|auto]",
+        "Show or change the interaction mode",
+    ),
+    info(
+        "permissions",
+        "/permissions [ask|auto|plan|skip|status|reset]",
+        "Show or change the permission profile",
+    ),
+    info("cancel", "/cancel", "Cancel the running or pending task"),
     info("quit", "/quit", "Leave cwsh"),
 ];
 
@@ -106,6 +123,13 @@ pub enum ModsAction {
     Toggle(String),
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PermissionsAction {
+    Status,
+    Set(PermissionMode),
+    Reset,
+}
+
 /// What `/model <name>` or `/model <provider> <name>` asks for.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ModelChange {
@@ -136,6 +160,9 @@ pub enum Command {
     Mods(ModsAction),
     Detect(DetectAction),
     Mcp,
+    Mode(Option<InteractionMode>),
+    Permissions(PermissionsAction),
+    Cancel,
     Quit,
 }
 
@@ -197,6 +224,29 @@ pub fn parse(line: &str) -> Result<Command, ParseError> {
             _ => Err(ParseError::Usage(usage_of("detect"))),
         },
         "mcp" => no_args(Command::Mcp, "mcp"),
+        "chat" => no_args(Command::Mode(Some(InteractionMode::Chat)), "chat"),
+        "research" => no_args(Command::Mode(Some(InteractionMode::Research)), "research"),
+        "plan" => no_args(Command::Mode(Some(InteractionMode::Plan)), "plan"),
+        "execute" => no_args(Command::Mode(Some(InteractionMode::Execute)), "execute"),
+        "auto" => no_args(Command::Mode(Some(InteractionMode::Auto)), "auto"),
+        "mode" => match args.as_slice() {
+            [] => Ok(Command::Mode(None)),
+            [mode] => mode
+                .parse::<InteractionMode>()
+                .map(|m| Command::Mode(Some(m)))
+                .map_err(ParseError::Invalid),
+            _ => Err(ParseError::Usage(usage_of("mode"))),
+        },
+        "permissions" => match args.as_slice() {
+            [] | ["status"] => Ok(Command::Permissions(PermissionsAction::Status)),
+            ["reset"] => Ok(Command::Permissions(PermissionsAction::Reset)),
+            [perm] => perm
+                .parse::<PermissionMode>()
+                .map(|p| Command::Permissions(PermissionsAction::Set(p)))
+                .map_err(ParseError::Invalid),
+            _ => Err(ParseError::Usage(usage_of("permissions"))),
+        },
+        "cancel" => no_args(Command::Cancel, "cancel"),
         "quit" | "exit" => no_args(Command::Quit, "quit"),
         "config" => match args.as_slice() {
             [] => Ok(Command::Config(ConfigAction::Summary)),

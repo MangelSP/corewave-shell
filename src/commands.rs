@@ -97,8 +97,20 @@ pub async fn detect(global_path: &Path, apply: bool) -> Result<()> {
     Ok(())
 }
 
-pub async fn run(global_path: &Path, goal: &str, workspace: Option<PathBuf>) -> Result<()> {
+pub async fn run(
+    global_path: &Path,
+    goal: &str,
+    workspace: Option<PathBuf>,
+    mode: Option<crate::policy::InteractionMode>,
+    permissions: Option<crate::policy::PermissionMode>,
+) -> Result<()> {
     let runtime = runtime(global_path)?;
+    let config = runtime.config().await;
+    let perm_mode = permissions.unwrap_or(config.permissions.default_mode);
+    let policy = crate::policy::PolicyEngine::new(perm_mode, config.permissions.clone());
+    let mode = mode.unwrap_or(crate::policy::InteractionMode::Execute);
+    let allow_write = policy.allows_workspace_write(mode).is_allowed();
+
     let workspace = match workspace {
         Some(path) => Some(path),
         None => Some(std::env::current_dir().context("could not read the current directory")?),
@@ -112,14 +124,14 @@ pub async fn run(global_path: &Path, goal: &str, workspace: Option<PathBuf>) -> 
         }
     });
 
-    let active = mods::active(&runtime.config().await);
+    let active = mods::active(&config);
     for warning in &active.warnings {
         eprintln!("warning: {warning}");
     }
     let result = Orchestrator::new(runtime.clone())
         .with_mods(active.mods)
         .with_events(sender)
-        .run(goal, workspace)
+        .run_mode(goal, workspace, mode, allow_write)
         .await;
     // The orchestrator owned the only sender, so the printer ends on its own.
     let _ = progress.await;

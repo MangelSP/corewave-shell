@@ -14,7 +14,10 @@ use crate::discovery::{self, Search};
 use crate::extension::Loaded;
 use crate::mods::{self, Mod};
 use crate::orchestrator::{Event, Orchestrator};
+use crate::policy::InteractionMode;
+use crate::policy::intent;
 use crate::providers::CompletionRequest;
+use crate::providers::typesafe::{DecisionEngine, SystemOneClient};
 use crate::runtime::RuntimeManager;
 use crate::skills::{self, Skill};
 
@@ -60,8 +63,28 @@ impl Runner {
         let sender = self.sender.clone();
 
         match effect {
-            Effect::RunGoal { prompt } => {
-                self.task = Some(tokio::spawn(run_goal(runtime, ctx, sender, prompt)));
+            Effect::ClassifyAndRun {
+                label,
+                prompt,
+                raw_input,
+            } => {
+                self.task = Some(tokio::spawn(classify_and_send(
+                    runtime, sender, label, prompt, raw_input,
+                )));
+            }
+            Effect::RunGoal {
+                prompt,
+                mode,
+                allow_workspace_write,
+            } => {
+                self.task = Some(tokio::spawn(run_goal(
+                    runtime,
+                    ctx,
+                    sender,
+                    prompt,
+                    mode,
+                    allow_workspace_write,
+                )));
             }
             Effect::Compact { history } => {
                 self.task = Some(tokio::spawn(compact(runtime, sender, history)));
@@ -256,11 +279,34 @@ async fn toggle_mod(runtime: RuntimeManager, sender: UnboundedSender<Msg>, name:
     send_snapshot(&runtime, &sender).await;
 }
 
+async fn classify_and_send(
+    runtime: RuntimeManager,
+    sender: UnboundedSender<Msg>,
+    label: String,
+    prompt: String,
+    raw_input: String,
+) {
+    let config = runtime.config().await;
+    let client = SystemOneClient::from_config(&config.system_one).ok();
+    let engine = client.as_ref().map(|c| c as &dyn DecisionEngine);
+    let outcome = intent::classify(&raw_input, engine, config.interaction.ask_when_ambiguous).await;
+    send(
+        &sender,
+        Msg::Classified {
+            label,
+            prompt,
+            outcome,
+        },
+    );
+}
+
 async fn run_goal(
     runtime: RuntimeManager,
     ctx: ShellContext,
     sender: UnboundedSender<Msg>,
     prompt: String,
+    mode: InteractionMode,
+    allow_workspace_write: bool,
 ) {
     let (events, mut received) = mpsc::unbounded_channel::<Event>();
 
@@ -297,7 +343,7 @@ async fn run_goal(
     let result = Orchestrator::new(runtime.clone())
         .with_events(events)
         .with_mods(active.mods)
-        .run(&prompt, Some(ctx.cwd))
+        .run_mode(&prompt, Some(ctx.cwd), mode, allow_workspace_write)
         .await;
     // The orchestrator owned the only sender, so the printer ends on its own.
     let _ = progress.await;
@@ -712,6 +758,8 @@ mod tests {
 
         s.runner.execute(Effect::RunGoal {
             prompt: "do it".into(),
+            mode: InteractionMode::Execute,
+            allow_workspace_write: true,
         });
 
         assert_eq!(info(next(&mut s.receiver).await), "Mods in effect: polite.");
@@ -737,6 +785,8 @@ mod tests {
 
         s.runner.execute(Effect::RunGoal {
             prompt: "do it".into(),
+            mode: InteractionMode::Execute,
+            allow_workspace_write: true,
         });
 
         let warning = failure(next(&mut s.receiver).await);
@@ -762,6 +812,8 @@ mod tests {
 
         s.runner.execute(Effect::RunGoal {
             prompt: "do it".into(),
+            mode: InteractionMode::Execute,
+            allow_workspace_write: true,
         });
 
         assert!(matches!(next(&mut s.receiver).await, Msg::Progress(_)));

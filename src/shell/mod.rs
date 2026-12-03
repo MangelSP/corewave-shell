@@ -34,12 +34,17 @@ use runner::Runner;
 
 use crate::config::store::{self, Loaded};
 use crate::config::{Config, ConfigError};
+use crate::policy::{InteractionMode, PermissionMode};
 use crate::runtime::RuntimeManager;
 
 /// How often the spinner and elapsed time move while work is running.
 const TICK: Duration = Duration::from_millis(100);
 
-pub async fn run(global_path: &Path) -> Result<()> {
+pub async fn run(
+    global_path: &Path,
+    mode: Option<InteractionMode>,
+    permissions: Option<PermissionMode>,
+) -> Result<()> {
     if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
         bail!("cwsh needs an interactive terminal; in scripts use `cwsh run <goal>`");
     }
@@ -55,13 +60,19 @@ pub async fn run(global_path: &Path) -> Result<()> {
         version: env!("CARGO_PKG_VERSION"),
     };
     let snapshot = runner::snapshot(&runtime).await;
-    let app = match problem {
+    let mut app = match problem {
         None => App::new(ctx.clone(), snapshot),
         Some(problem) => {
             let text = std::fs::read_to_string(&ctx.global_path).unwrap_or_default();
             App::recovering(ctx.clone(), snapshot, &text, problem)
         }
     };
+    if let Some(m) = mode {
+        app.interaction_mode = m;
+    }
+    if let Some(p) = permissions {
+        app.permission_mode = p;
+    }
 
     event_loop(app, runtime, ctx).await
 }

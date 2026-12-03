@@ -16,6 +16,8 @@ use super::{ui, views};
 use crate::config::store::{KeyUpdate, ProviderUpdate};
 use crate::config::{ProviderId, Role, Secret};
 use crate::orchestrator::{self, Plan, Report, Task, TaskOutcome, TaskStatus, Verdict};
+use crate::policy::intent::IntentOutcome;
+use crate::policy::{InteractionMode, PermissionMode};
 use crate::runtime::ProviderUsage;
 
 fn report(answer: &str) -> Report {
@@ -49,13 +51,18 @@ fn info(app: &mut App, text: &str) {
 #[test]
 fn a_goal_goes_to_the_orchestrator() {
     let mut app = app();
+    app.interaction_mode = InteractionMode::Execute;
+    app.permission_mode = PermissionMode::Auto;
+    app.config.permissions.policy.workspace_write = true;
 
     let effects = send(&mut app, "build a login page");
 
     assert_eq!(
         effects,
         vec![Effect::RunGoal {
-            prompt: "build a login page".into()
+            prompt: "build a login page".into(),
+            mode: InteractionMode::Execute,
+            allow_workspace_write: true,
         }]
     );
     assert!(app.is_busy());
@@ -94,6 +101,9 @@ fn without_a_working_orchestrator_the_goal_is_refused_with_the_way_out() {
 #[test]
 fn the_answer_is_shown_and_remembered_for_the_next_goal() {
     let mut app = app();
+    app.interaction_mode = InteractionMode::Execute;
+    app.permission_mode = PermissionMode::Auto;
+    app.config.permissions.policy.workspace_write = true;
     send(&mut app, "goal one");
     finish(&mut app, "answer one");
 
@@ -101,7 +111,7 @@ fn the_answer_is_shown_and_remembered_for_the_next_goal() {
     assert!(!app.is_busy());
 
     let effects = send(&mut app, "goal two");
-    let Effect::RunGoal { prompt } = &effects[0] else {
+    let Effect::RunGoal { prompt, .. } = &effects[0] else {
         panic!("expected a run, got {effects:?}");
     };
     assert!(prompt.contains("goal one") && prompt.contains("answer one"));
@@ -258,6 +268,9 @@ fn ctrl_d_quits_only_from_an_empty_input() {
 #[test]
 fn alt_enter_adds_a_line_instead_of_sending() {
     let mut app = app();
+    app.interaction_mode = InteractionMode::Execute;
+    app.permission_mode = PermissionMode::Auto;
+    app.config.permissions.policy.workspace_write = true;
     write(&mut app, "first");
     let effects = press(&mut app, alt(KeyCode::Enter));
     write(&mut app, "second");
@@ -269,7 +282,9 @@ fn alt_enter_adds_a_line_instead_of_sending() {
     assert_eq!(
         effects,
         vec![Effect::RunGoal {
-            prompt: "first\nsecond".into()
+            prompt: "first\nsecond".into(),
+            mode: InteractionMode::Execute,
+            allow_workspace_write: true,
         }]
     );
 }
@@ -710,6 +725,9 @@ fn a_bad_skill_or_mod_name_never_reaches_the_runner() {
 #[test]
 fn running_a_skill_asks_for_it_then_sends_it_as_a_goal() {
     let mut app = app();
+    app.interaction_mode = InteractionMode::Execute;
+    app.permission_mode = PermissionMode::Auto;
+    app.config.permissions.policy.workspace_write = true;
 
     let effects = send(&mut app, "/skills run review src/lib.rs");
     assert_eq!(
@@ -728,7 +746,9 @@ fn running_a_skill_asks_for_it_then_sends_it_as_a_goal() {
     assert_eq!(
         effects,
         vec![Effect::RunGoal {
-            prompt: "Run the user's skill `review`:\n\nLook at it.".into()
+            prompt: "Run the user's skill `review`:\n\nLook at it.".into(),
+            mode: InteractionMode::Execute,
+            allow_workspace_write: true,
         }]
     );
     assert!(app.is_busy());
@@ -736,7 +756,7 @@ fn running_a_skill_asks_for_it_then_sends_it_as_a_goal() {
     // The conversation remembers the command, not the whole skill text.
     finish(&mut app, "reviewed");
     let effects = send(&mut app, "next");
-    let Effect::RunGoal { prompt } = &effects[0] else {
+    let Effect::RunGoal { prompt, .. } = &effects[0] else {
         panic!("expected a run");
     };
     assert!(prompt.contains("/skills run review src/lib.rs"));
@@ -1321,4 +1341,87 @@ fn context_warns_when_history_is_close_to_its_budget() {
         "{}",
         last(&app).text
     );
+}
+
+// --- Feature 5.3: modes and permissions ------------------------------------
+
+#[test]
+fn mode_and_permission_slash_commands_update_state_and_status_bar() {
+    let mut app = app();
+    assert_eq!(app.interaction_mode, InteractionMode::Auto);
+    assert_eq!(app.permission_mode, PermissionMode::Ask);
+
+    send(&mut app, "/research");
+    assert_eq!(app.interaction_mode, InteractionMode::Research);
+
+    send(&mut app, "/plan");
+    assert_eq!(app.interaction_mode, InteractionMode::Plan);
+
+    send(&mut app, "/execute");
+    assert_eq!(app.interaction_mode, InteractionMode::Execute);
+
+    send(&mut app, "/chat");
+    assert_eq!(app.interaction_mode, InteractionMode::Chat);
+
+    send(&mut app, "/mode auto");
+    assert_eq!(app.interaction_mode, InteractionMode::Auto);
+
+    send(&mut app, "/permissions skip");
+    assert_eq!(app.permission_mode, PermissionMode::Skip);
+
+    send(&mut app, "/permissions status");
+    assert!(last(&app).text.contains("Permissions: `skip`"));
+
+    send(&mut app, "/permissions reset");
+    assert_eq!(app.interaction_mode, InteractionMode::Auto);
+    assert_eq!(app.permission_mode, PermissionMode::Ask);
+
+    let rendered = screen(&mut app, 100, 24);
+    assert!(rendered.contains("MODE:auto"), "{rendered}");
+    assert!(rendered.contains("PERM:ask"), "{rendered}");
+}
+
+#[test]
+fn auto_mode_classifies_then_asks_before_executing_under_ask_permissions() {
+    let mut app = app();
+    let effects = send(&mut app, "Implementa algo");
+    assert!(matches!(
+        effects.as_slice(),
+        [Effect::ClassifyAndRun { .. }]
+    ));
+
+    let effects = app.update(Msg::Classified {
+        label: "Implementa algo".into(),
+        prompt: "Implementa algo".into(),
+        outcome: IntentOutcome::Resolved {
+            mode: InteractionMode::Execute,
+            high_risk: false,
+            via_jev: false,
+        },
+    });
+    assert!(effects.is_empty());
+    assert!(!app.is_busy());
+    assert!(last(&app).text.contains("[y/N]"));
+
+    let confirmed = send(&mut app, "y");
+    assert_eq!(
+        confirmed,
+        vec![Effect::RunGoal {
+            prompt: "Implementa algo".into(),
+            mode: InteractionMode::Execute,
+            allow_workspace_write: true,
+        }]
+    );
+}
+
+#[test]
+fn cancel_command_aborts_active_task() {
+    let mut app = app();
+    send(&mut app, "/chat");
+    send(&mut app, "Hola");
+    assert!(app.is_busy());
+
+    let effects = send(&mut app, "/cancel");
+    assert_eq!(effects, vec![Effect::CancelTask]);
+    assert!(!app.is_busy());
 }

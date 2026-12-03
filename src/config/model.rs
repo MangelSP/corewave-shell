@@ -8,6 +8,7 @@ use std::str::FromStr;
 use serde::{Deserialize, Serialize};
 
 use super::secret::{REDACTED, Secret};
+use crate::policy::{InteractionMode, PermissionMode};
 
 /// Model used by the orchestrator unless the user changes it.
 pub const DEFAULT_ORCHESTRATOR_MODEL: &str = "claude-opus-5-5";
@@ -309,6 +310,151 @@ pub struct FailoverConfig {
     pub chains: BTreeMap<Role, Vec<RoleAssignment>>,
 }
 
+/// Configuration for TypeSafe AI System One (`jev`) decision model.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct SystemOneConfig {
+    pub enabled: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub api_key: Option<Secret>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub api_key_env: Option<String>,
+    pub base_url: String,
+    pub model: String,
+    pub timeout_secs: u64,
+}
+
+impl Default for SystemOneConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            api_key: None,
+            api_key_env: Some("TYPESAFE_API_KEY".to_owned()),
+            base_url: "https://api.typesafe.ai".to_owned(),
+            model: "jev-latest".to_owned(),
+            timeout_secs: 15,
+        }
+    }
+}
+
+impl SystemOneConfig {
+    pub fn resolve_api_key(&self) -> Option<Secret> {
+        if let Some(key) = self.api_key.as_ref().filter(|key| !key.is_empty()) {
+            return Some(key.clone());
+        }
+        let name = self.api_key_env.as_deref()?;
+        std::env::var(name)
+            .ok()
+            .map(Secret::new)
+            .filter(|key| !key.is_empty())
+    }
+}
+
+/// Default interaction mode and ambiguity behavior.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct InteractionConfig {
+    pub default_mode: InteractionMode,
+    pub ask_when_ambiguous: bool,
+}
+
+impl Default for InteractionConfig {
+    fn default() -> Self {
+        Self {
+            default_mode: InteractionMode::Auto,
+            ask_when_ambiguous: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct PermissionPolicyConfig {
+    pub read_workspace: bool,
+    pub research: bool,
+    pub workspace_write: bool,
+    pub command_execution: bool,
+    pub external_upload: bool,
+    pub install_dependencies: bool,
+    pub delete_files: bool,
+    pub privileged_commands: bool,
+}
+
+impl Default for PermissionPolicyConfig {
+    fn default() -> Self {
+        Self {
+            read_workspace: true,
+            research: true,
+            workspace_write: false,
+            command_execution: false,
+            external_upload: false,
+            install_dependencies: false,
+            delete_files: false,
+            privileged_commands: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct SkipConfig {
+    pub scope: String,
+    pub allow_read: bool,
+    pub allow_tests: bool,
+    pub allow_workspace_write: bool,
+}
+
+impl Default for SkipConfig {
+    fn default() -> Self {
+        Self {
+            scope: "session".to_owned(),
+            allow_read: true,
+            allow_tests: false,
+            allow_workspace_write: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ConfirmationConfig {
+    pub require_for_installation: bool,
+    pub require_for_deletion: bool,
+    pub require_for_external_upload: bool,
+    pub require_for_global_changes: bool,
+}
+
+impl Default for ConfirmationConfig {
+    fn default() -> Self {
+        Self {
+            require_for_installation: true,
+            require_for_deletion: true,
+            require_for_external_upload: true,
+            require_for_global_changes: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct PermissionsConfig {
+    pub default_mode: PermissionMode,
+    pub policy: PermissionPolicyConfig,
+    pub skip: SkipConfig,
+    pub confirmation: ConfirmationConfig,
+}
+
+impl Default for PermissionsConfig {
+    fn default() -> Self {
+        Self {
+            default_mode: PermissionMode::Ask,
+            policy: PermissionPolicyConfig::default(),
+            skip: SkipConfig::default(),
+            confirmation: ConfirmationConfig::default(),
+        }
+    }
+}
+
 /// The full, merged configuration.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -316,6 +462,9 @@ pub struct Config {
     pub orchestrator: OrchestratorConfig,
     pub context: ContextConfig,
     pub failover: FailoverConfig,
+    pub system_one: SystemOneConfig,
+    pub interaction: InteractionConfig,
+    pub permissions: PermissionsConfig,
     pub providers: BTreeMap<ProviderId, ProviderConfig>,
     pub roles: BTreeMap<Role, RoleAssignment>,
     pub skills: SkillsConfig,
@@ -329,6 +478,9 @@ impl Default for Config {
             orchestrator: OrchestratorConfig::default(),
             context: ContextConfig::default(),
             failover: FailoverConfig::default(),
+            system_one: SystemOneConfig::default(),
+            interaction: InteractionConfig::default(),
+            permissions: PermissionsConfig::default(),
             providers: default_providers(),
             roles: default_roles(),
             skills: SkillsConfig::default(),
@@ -513,6 +665,13 @@ impl Config {
             }
         }
 
+        if self.system_one.enabled && self.system_one.model.trim().is_empty() {
+            problems.push("system_one.model must not be empty".to_owned());
+        }
+        if self.system_one.timeout_secs == 0 {
+            problems.push("system_one.timeout_secs must be at least 1".to_owned());
+        }
+
         if problems.is_empty() {
             Ok(())
         } else {
@@ -530,6 +689,13 @@ impl Config {
             .get(&orchestrator)
             .is_some_and(|provider| !provider.enabled)
         {
+            if self.system_one.enabled && self.system_one.resolve_api_key().is_none() {
+                warnings.push(
+                "system_one is enabled but no API key was found (set TYPESAFE_API_KEY or system_one.api_key)"
+                    .to_owned(),
+            );
+            }
+
             warnings.push(format!(
                 "providers.{orchestrator} is disabled; the orchestrator cannot run"
             ));
@@ -541,6 +707,13 @@ impl Config {
                 && provider.resolve_api_key().is_none()
                 && self.is_in_use(*id)
             {
+                if self.system_one.enabled && self.system_one.resolve_api_key().is_none() {
+                    warnings.push(
+                "system_one is enabled but no API key was found (set TYPESAFE_API_KEY or system_one.api_key)"
+                    .to_owned(),
+            );
+                }
+
                 warnings.push(format!(
                     "providers.{id} is enabled but no API key was found (run /login or set the env var)"
                 ));
@@ -548,6 +721,13 @@ impl Config {
         }
 
         if self.failover.enabled && self.failover.chains.values().all(Vec::is_empty) {
+            if self.system_one.enabled && self.system_one.resolve_api_key().is_none() {
+                warnings.push(
+                "system_one is enabled but no API key was found (set TYPESAFE_API_KEY or system_one.api_key)"
+                    .to_owned(),
+            );
+            }
+
             warnings.push("failover.enabled is true but no failover.chains are set".into());
         }
         for (role, chain) in &self.failover.chains {
@@ -557,6 +737,13 @@ impl Config {
                     .get(&entry.provider)
                     .is_some_and(|provider| provider.enabled);
                 if !enabled {
+                    if self.system_one.enabled && self.system_one.resolve_api_key().is_none() {
+                        warnings.push(
+                "system_one is enabled but no API key was found (set TYPESAFE_API_KEY or system_one.api_key)"
+                    .to_owned(),
+            );
+                    }
+
                     warnings.push(format!(
                         "failover.chains.{role} lists `{}`, which is disabled",
                         entry.provider
@@ -571,11 +758,25 @@ impl Config {
                 .get(&assignment.provider)
                 .is_some_and(|provider| provider.enabled);
             if !enabled {
+                if self.system_one.enabled && self.system_one.resolve_api_key().is_none() {
+                    warnings.push(
+                "system_one is enabled but no API key was found (set TYPESAFE_API_KEY or system_one.api_key)"
+                    .to_owned(),
+            );
+                }
+
                 warnings.push(format!(
                     "roles.{role} points to provider `{}`, which is disabled",
                     assignment.provider
                 ));
             }
+        }
+
+        if self.system_one.enabled && self.system_one.resolve_api_key().is_none() {
+            warnings.push(
+                "system_one is enabled but no API key was found (set TYPESAFE_API_KEY or system_one.api_key)"
+                    .to_owned(),
+            );
         }
 
         warnings
@@ -602,6 +803,14 @@ impl Config {
             if provider.api_key.as_ref().is_some_and(|key| !key.is_empty()) {
                 provider.api_key = Some(Secret::new(REDACTED));
             }
+        }
+        if copy
+            .system_one
+            .api_key
+            .as_ref()
+            .is_some_and(|key| !key.is_empty())
+        {
+            copy.system_one.api_key = Some(Secret::new(REDACTED));
         }
         copy
     }
