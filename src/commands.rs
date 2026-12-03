@@ -151,6 +151,7 @@ pub(crate) fn describe(event: &Event, model: &str) -> String {
     match event {
         Event::Planning => format!("[plan] {model} is planning..."),
         Event::Planned { tasks } => format!("[plan] {tasks} task(s)"),
+        Event::PlanReady { tasks } => format!("[plan] {} task(s) queued", tasks.len()),
         Event::TaskStarted { id, role } => format!("[task {id}] {role} started"),
         Event::TaskFinished { id, success } => {
             let state = if *success { "done" } else { "failed" };

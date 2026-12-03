@@ -9,9 +9,11 @@
 //! The loop in [`run`] only moves messages between them.
 
 mod app;
+mod changes;
 mod conversation;
 mod editor;
 mod login;
+mod palette;
 mod picker;
 mod runner;
 mod slash;
@@ -19,6 +21,7 @@ mod term;
 #[cfg(test)]
 mod testutil;
 mod text;
+mod theme;
 mod ui;
 mod views;
 

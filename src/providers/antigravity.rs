@@ -134,6 +134,7 @@ fn parse(stdout: &str, requested_model: &str) -> Result<Completion, ProviderErro
         usage: Usage {
             input_tokens: reply.usage.input_tokens + reply.usage.cache_read_tokens,
             output_tokens: reply.usage.output_tokens,
+            cost_micro_usd: 0,
         },
         // It does not say which model answered.
         model: requested_model.to_owned(),

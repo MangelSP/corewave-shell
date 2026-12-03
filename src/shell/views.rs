@@ -8,8 +8,8 @@ use super::slash::COMMANDS;
 use super::text::approx_tokens;
 use crate::config::{Config, ProviderId, Role};
 use crate::orchestrator::{Report, TaskStatus};
-use crate::runtime::ProviderUsage;
 use crate::runtime::context::{Source, Window};
+use crate::runtime::{ProviderUsage, format_usd, is_subscription_provider};
 
 pub fn help() -> String {
     let mut text = String::from(
@@ -63,16 +63,31 @@ pub fn cost(usage: &BTreeMap<ProviderId, ProviderUsage>) -> String {
         return "Nothing spent yet in this session.".to_owned();
     }
     let mut lines = vec![format!(
-        "{:<10} {:>6} {:>7} {:>11} {:>11}",
-        "PROVIDER", "CALLS", "FAILED", "TOKENS IN", "TOKENS OUT"
+        "{:<12} {:>6} {:>7} {:>11} {:>11}  {}",
+        "PROVIDER", "CALLS", "FAILED", "TOKENS IN", "TOKENS OUT", "COST"
     )];
     for (provider, used) in usage {
+        let cost_col = if *provider == ProviderId::Ollama {
+            "local ($0)".to_owned()
+        } else if is_subscription_provider(*provider) {
+            if used.reported_cost_micro_usd > 0 {
+                format!("{} (sub)", format_usd(used.reported_cost_micro_usd))
+            } else if used.estimated_cost_micro_usd > 0 {
+                format!("~{} (sub)", format_usd(used.estimated_cost_micro_usd))
+            } else {
+                "sub".to_owned()
+            }
+        } else if used.effective_cost_micro_usd() > 0 {
+            format!("~{}", format_usd(used.effective_cost_micro_usd()))
+        } else {
+            "—".to_owned()
+        };
         lines.push(format!(
-            "{provider:<10} {:>6} {:>7} {:>11} {:>11}",
+            "{provider:<12} {:>6} {:>7} {:>11} {:>11}  {cost_col}",
             used.calls, used.failures, used.input_tokens, used.output_tokens
         ));
     }
-    lines.push("Counted since this shell started. Prices are not tracked.".to_owned());
+    lines.push("Counted since this shell started. `~` = estimated API rate; `(sub)` = covered by CLI login.".to_owned());
     lines.join("\n")
 }
 

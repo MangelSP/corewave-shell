@@ -701,3 +701,128 @@ fn a_missing_key_is_only_warned_about_for_a_provider_that_is_used() {
         used.warnings()
     );
 }
+
+#[test]
+fn default_template_parses_with_ui_defaults() {
+    let config = parse_config(store::DEFAULT_TEMPLATE, None).unwrap();
+    assert_eq!(config.ui.theme, "corewave-dark");
+    assert_eq!(config.ui.surface, SurfaceMode::Transparent);
+    assert_eq!(config.ui.card_style, CardStyle::Rounded);
+    assert_eq!(config.ui.density, UiDensity::Comfortable);
+}
+
+#[test]
+fn unknown_ui_theme_is_rejected() {
+    let err = parse_config("[ui]\ntheme = \"cyberpunk-99\"\n", None)
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("ui.theme"), "{err}");
+    assert!(err.contains("cyberpunk-99"), "{err}");
+}
+
+#[test]
+fn set_ui_updates_fields_preserving_comments() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.toml");
+    std::fs::write(&path, "# user comment\n[ui]\ntheme = \"corewave-dark\"\n").unwrap();
+
+    store::set_ui(
+        &path,
+        &store::UiUpdate {
+            theme: Some("gentle-neon".into()),
+            surface: Some(SurfaceMode::Tinted),
+            card_style: Some(CardStyle::Float),
+            density: Some(UiDensity::Compact),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    let text = std::fs::read_to_string(&path).unwrap();
+    assert!(text.contains("# user comment"), "{text}");
+    let reloaded = parse_config(&text, Some(&path)).unwrap();
+    assert_eq!(reloaded.ui.theme, "gentle-neon");
+    assert_eq!(reloaded.ui.surface, SurfaceMode::Tinted);
+    assert_eq!(reloaded.ui.card_style, CardStyle::Float);
+    assert_eq!(reloaded.ui.density, UiDensity::Compact);
+}
+
+#[test]
+fn a_project_file_cannot_set_ui() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join(paths::PROJECT_FILE),
+        "[ui]\ntheme = \"gentle-neon\"\n",
+    )
+    .unwrap();
+
+    let err = store::load(&dir.path().join("missing.toml"), dir.path()).unwrap_err();
+    assert!(matches!(err, ConfigError::Parse { .. }), "{err}");
+}
+
+#[test]
+fn profiles_round_trip_save_apply_and_delete() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.toml");
+    store::init(&path, true).unwrap();
+
+    let mut roles = std::collections::BTreeMap::new();
+    roles.insert(
+        Role::Coder,
+        RoleAssignment::new(ProviderId::Openai, "gpt-4o"),
+    );
+    let profile = ModelProfile {
+        description: Some("Fast profile".into()),
+        orchestrator: Some(RoleAssignment::new(
+            ProviderId::ClaudeCode,
+            "claude-sonnet-4-6",
+        )),
+        roles,
+    };
+
+    store::save_profile(&path, "fast", &profile).unwrap();
+    let loaded = store::load(&path, dir.path()).unwrap().config;
+    assert_eq!(loaded.profiles.get("fast"), Some(&profile));
+
+    store::apply_profile(&path, &profile).unwrap();
+    let applied = store::load(&path, dir.path()).unwrap().config;
+    assert_eq!(applied.orchestrator.provider, ProviderId::ClaudeCode);
+    assert_eq!(applied.orchestrator.model, "claude-sonnet-4-6");
+    assert_eq!(
+        applied.roles[&Role::Coder],
+        RoleAssignment::new(ProviderId::Openai, "gpt-4o")
+    );
+
+    store::delete_profile(&path, "fast").unwrap();
+    let after_delete = store::load(&path, dir.path()).unwrap().config;
+    assert!(!after_delete.profiles.contains_key("fast"));
+}
+
+#[test]
+fn invalid_profile_name_or_quota_is_rejected() {
+    let bad_name = parse_config("[profiles.BadName]\ndescription = \"x\"\n", None)
+        .unwrap_err()
+        .to_string();
+    assert!(bad_name.contains("profiles.BadName"), "{bad_name}");
+
+    let bad_quota = parse_config(
+        "[profiles.leak.roles.coder]\nprovider = \"claude_code\"\nmodel = \"default\"\n",
+        None,
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(bad_quota.contains("allow_fallback"), "{bad_quota}");
+}
+
+#[test]
+fn a_project_file_cannot_set_profiles() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join(paths::PROJECT_FILE),
+        "[profiles.fast]\ndescription = \"nope\"\n",
+    )
+    .unwrap();
+
+    let err = store::load(&dir.path().join("missing.toml"), dir.path()).unwrap_err();
+    assert!(matches!(err, ConfigError::Parse { .. }), "{err}");
+}

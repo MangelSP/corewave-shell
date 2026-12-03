@@ -226,12 +226,24 @@ pub struct RoleAssignment {
 }
 
 impl RoleAssignment {
-    fn new(provider: ProviderId, model: &str) -> Self {
+    pub fn new(provider: ProviderId, model: &str) -> Self {
         Self {
             provider,
             model: model.to_owned(),
         }
     }
+}
+
+/// Named snapshot of orchestrator + role model assignments (`[profiles.<name>]`).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ModelProfile {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub orchestrator: Option<RoleAssignment>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub roles: BTreeMap<Role, RoleAssignment>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -455,6 +467,162 @@ impl Default for PermissionsConfig {
     }
 }
 
+pub const BUILTIN_THEMES: [&str; 6] = [
+    "corewave-dark",
+    "gentle",
+    "gentle-neon",
+    "rose-cute",
+    "gentle-sexy",
+    "minimal-mono",
+];
+
+pub fn is_builtin_theme(name: &str) -> bool {
+    BUILTIN_THEMES.contains(&name)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SurfaceMode {
+    #[default]
+    Transparent,
+    Tinted,
+}
+
+impl SurfaceMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Transparent => "transparent",
+            Self::Tinted => "tinted",
+        }
+    }
+}
+
+impl fmt::Display for SurfaceMode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.pad(self.as_str())
+    }
+}
+
+impl FromStr for SurfaceMode {
+    type Err = ParseIdError;
+
+    fn from_str(input: &str) -> Result<Self, Self::Err> {
+        match input.trim().to_ascii_lowercase().as_str() {
+            "transparent" => Ok(Self::Transparent),
+            "tinted" => Ok(Self::Tinted),
+            _ => Err(ParseIdError {
+                kind: "surface",
+                input: input.to_owned(),
+                expected: "transparent, tinted".to_owned(),
+            }),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CardStyle {
+    #[default]
+    Rounded,
+    Float,
+    Plain,
+}
+
+impl CardStyle {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Rounded => "rounded",
+            Self::Float => "float",
+            Self::Plain => "plain",
+        }
+    }
+}
+
+impl fmt::Display for CardStyle {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.pad(self.as_str())
+    }
+}
+
+impl FromStr for CardStyle {
+    type Err = ParseIdError;
+
+    fn from_str(input: &str) -> Result<Self, Self::Err> {
+        match input.trim().to_ascii_lowercase().as_str() {
+            "rounded" => Ok(Self::Rounded),
+            "float" => Ok(Self::Float),
+            "plain" => Ok(Self::Plain),
+            _ => Err(ParseIdError {
+                kind: "style",
+                input: input.to_owned(),
+                expected: "rounded, float, plain".to_owned(),
+            }),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UiDensity {
+    #[default]
+    Comfortable,
+    Compact,
+}
+
+impl UiDensity {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Comfortable => "comfortable",
+            Self::Compact => "compact",
+        }
+    }
+}
+
+impl fmt::Display for UiDensity {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.pad(self.as_str())
+    }
+}
+
+impl FromStr for UiDensity {
+    type Err = ParseIdError;
+
+    fn from_str(input: &str) -> Result<Self, Self::Err> {
+        match input.trim().to_ascii_lowercase().as_str() {
+            "comfortable" => Ok(Self::Comfortable),
+            "compact" => Ok(Self::Compact),
+            _ => Err(ParseIdError {
+                kind: "density",
+                input: input.to_owned(),
+                expected: "comfortable, compact".to_owned(),
+            }),
+        }
+    }
+}
+
+/// Visual appearance of the interactive shell.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct UiConfig {
+    pub theme: String,
+    pub surface: SurfaceMode,
+    pub card_style: CardStyle,
+    pub density: UiDensity,
+    pub show_rail: bool,
+}
+
+impl Default for UiConfig {
+    fn default() -> Self {
+        Self {
+            theme: BUILTIN_THEMES[0].to_owned(),
+            surface: SurfaceMode::Transparent,
+            card_style: CardStyle::Rounded,
+            density: UiDensity::Comfortable,
+            show_rail: true,
+        }
+    }
+}
+
 /// The full, merged configuration.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -465,8 +633,10 @@ pub struct Config {
     pub system_one: SystemOneConfig,
     pub interaction: InteractionConfig,
     pub permissions: PermissionsConfig,
+    pub ui: UiConfig,
     pub providers: BTreeMap<ProviderId, ProviderConfig>,
     pub roles: BTreeMap<Role, RoleAssignment>,
+    pub profiles: BTreeMap<String, ModelProfile>,
     pub skills: SkillsConfig,
     pub mods: ModsConfig,
     pub mcp: McpConfig,
@@ -481,8 +651,10 @@ impl Default for Config {
             system_one: SystemOneConfig::default(),
             interaction: InteractionConfig::default(),
             permissions: PermissionsConfig::default(),
+            ui: UiConfig::default(),
             providers: default_providers(),
             roles: default_roles(),
+            profiles: BTreeMap::new(),
             skills: SkillsConfig::default(),
             mods: ModsConfig::default(),
             mcp: McpConfig::default(),
@@ -670,6 +842,49 @@ impl Config {
         }
         if self.system_one.timeout_secs == 0 {
             problems.push("system_one.timeout_secs must be at least 1".to_owned());
+        }
+        if !is_builtin_theme(&self.ui.theme) {
+            problems.push(format!(
+                "ui.theme `{}` is not a known theme (expected one of: {})",
+                self.ui.theme,
+                BUILTIN_THEMES.join(", ")
+            ));
+        }
+
+        for (name, profile) in &self.profiles {
+            if !crate::extension::valid_name(name) {
+                problems.push(format!(
+                    "profiles.{name}: profile name must use lowercase letters, digits, `-` and `_`"
+                ));
+            }
+            if let Some(orch) = &profile.orchestrator {
+                if orch.model.trim().is_empty() {
+                    problems.push(format!(
+                        "profiles.{name}.orchestrator.model must not be empty"
+                    ));
+                }
+                if !orch.provider.can_orchestrate() {
+                    problems.push(format!(
+                        "profiles.{name}.orchestrator.provider cannot be `{}`: it edits files and cannot plan",
+                        orch.provider
+                    ));
+                }
+            }
+            for (role, assignment) in &profile.roles {
+                if assignment.model.trim().is_empty() {
+                    problems.push(format!(
+                        "profiles.{name}.roles.{role}.model must not be empty"
+                    ));
+                }
+                if assignment.provider.spends_anthropic_quota() && !self.orchestrator.allow_fallback
+                {
+                    problems.push(format!(
+                        "profiles.{name}.roles.{role} uses {}, which is reserved for the orchestrator; \
+                         set orchestrator.allow_fallback = true to allow it",
+                        assignment.provider
+                    ));
+                }
+            }
         }
 
         if problems.is_empty() {

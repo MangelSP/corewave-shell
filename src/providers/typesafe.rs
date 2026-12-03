@@ -220,6 +220,7 @@ impl DecisionEngine for SystemOneClient {
             usage: Usage {
                 input_tokens: raw.usage.input_tokens,
                 output_tokens: raw.usage.output_tokens,
+                cost_micro_usd: 0,
             },
         })
     }

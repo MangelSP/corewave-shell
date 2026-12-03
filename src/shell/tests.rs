@@ -597,6 +597,7 @@ fn cost_reports_what_the_providers_counted() {
             failures: 1,
             input_tokens: 1200,
             output_tokens: 345,
+            ..ProviderUsage::default()
         },
     );
     app.update(Msg::Snapshot(Box::new(snap)));
@@ -1453,4 +1454,317 @@ fn attach_attachments_and_media_setup_commands_produce_expected_effects() {
     ]));
     let rendered = screen(&mut app, 100, 24);
     assert!(rendered.contains("ATTACH:1"), "{rendered}");
+}
+
+// --- Feature 5.4-A: Theme Engine & Chrome ----------------------------------
+
+#[test]
+fn theme_command_updates_ui_config_and_emits_set_ui() {
+    let mut app = app();
+
+    let list_effects = send(&mut app, "/theme");
+    assert!(list_effects.is_empty());
+    assert!(last(&app).text.contains("corewave-dark"));
+
+    let preset_effects = send(&mut app, "/theme gentle-neon");
+    assert_eq!(app.config.ui.theme, "gentle-neon");
+    assert_eq!(
+        preset_effects,
+        vec![Effect::SetUi(crate::config::store::UiUpdate {
+            theme: Some("gentle-neon".into()),
+            ..Default::default()
+        })]
+    );
+
+    let surface_effects = send(&mut app, "/theme surface tinted");
+    assert_eq!(app.config.ui.surface, crate::config::SurfaceMode::Tinted);
+    assert_eq!(
+        surface_effects,
+        vec![Effect::SetUi(crate::config::store::UiUpdate {
+            surface: Some(crate::config::SurfaceMode::Tinted),
+            ..Default::default()
+        })]
+    );
+
+    let style_effects = send(&mut app, "/theme style float");
+    assert_eq!(app.config.ui.card_style, crate::config::CardStyle::Float);
+    assert_eq!(
+        style_effects,
+        vec![Effect::SetUi(crate::config::store::UiUpdate {
+            card_style: Some(crate::config::CardStyle::Float),
+            ..Default::default()
+        })]
+    );
+
+    let density_effects = send(&mut app, "/theme density compact");
+    assert_eq!(app.config.ui.density, crate::config::UiDensity::Compact);
+    assert_eq!(
+        density_effects,
+        vec![Effect::SetUi(crate::config::store::UiUpdate {
+            density: Some(crate::config::UiDensity::Compact),
+            ..Default::default()
+        })]
+    );
+}
+
+#[test]
+fn gentle_neon_tinted_surface_and_float_style_render_expected_colors() {
+    let mut app = app();
+    send(&mut app, "/theme gentle-neon");
+    send(&mut app, "/theme surface tinted");
+    send(&mut app, "/theme style float");
+
+    let mut term = terminal(100, 24);
+    term.draw(|frame| ui::draw(frame, &mut app)).unwrap();
+    let buffer = term.backend().buffer();
+
+    // Tinted surface applies gentle-neon's RGB surface_bg to the background.
+    assert_eq!(buffer[(0, 0)].bg, Color::Rgb(0, 240, 255));
+    assert_eq!(buffer[(99, 23)].bg, Color::Rgb(14, 16, 28));
+}
+
+#[test]
+fn compact_density_omits_blank_separator_between_turns() {
+    let mut comfortable = app();
+    comfortable.transcript = vec![Entry::user("one"), Entry::assistant("two")];
+    let out_comfortable = screen(&mut comfortable, 80, 12);
+
+    let mut compact = app();
+    compact.transcript = vec![Entry::user("one"), Entry::assistant("two")];
+    send(&mut compact, "/theme density compact");
+    // Reset transcript to just the two turns for a direct comparison.
+    compact.transcript = vec![Entry::user("one"), Entry::assistant("two")];
+    let out_compact = screen(&mut compact, 80, 12);
+
+    assert!(
+        out_comfortable.contains("❯ one\n\n◆ two"),
+        "{out_comfortable}"
+    );
+    assert!(out_compact.contains("❯ one\n◆ two"), "{out_compact}");
+}
+
+// --- Feature 5.4-B: Command Palette, Model Profiles & Confirm Modal --------
+
+#[test]
+fn ctrl_p_opens_palette_filters_and_runs_command() {
+    let mut app = app();
+    press(&mut app, ctrl('p'));
+    assert!(matches!(app.mode, Mode::Palette(_)));
+
+    let rendered = screen(&mut app, 100, 24);
+    assert!(rendered.contains("Command Palette"), "{rendered}");
+
+    write(&mut app, "gentle-sexy");
+    let effects = press(&mut app, key(KeyCode::Enter));
+    assert!(matches!(app.mode, Mode::Chat));
+    assert_eq!(app.config.ui.theme, "gentle-sexy");
+    assert_eq!(
+        effects,
+        vec![Effect::SetUi(crate::config::store::UiUpdate {
+            theme: Some("gentle-sexy".into()),
+            ..Default::default()
+        })]
+    );
+}
+
+#[test]
+fn profile_slash_commands_emit_expected_effects() {
+    let mut app = app();
+
+    let list = send(&mut app, "/profile");
+    assert!(list.is_empty());
+    assert!(last(&app).text.contains("No saved profiles"));
+
+    assert_eq!(
+        send(&mut app, "/profile save fast"),
+        vec![Effect::SaveProfile("fast".into())]
+    );
+    assert_eq!(
+        send(&mut app, "/profile use fast"),
+        vec![Effect::ApplyProfile("fast".into())]
+    );
+    assert_eq!(
+        send(&mut app, "/profile delete fast"),
+        vec![Effect::DeleteProfile("fast".into())]
+    );
+}
+
+#[test]
+fn confirm_modal_renders_and_supports_arrow_toggle_and_esc() {
+    let mut app = app();
+    send(&mut app, "/auto");
+    send(&mut app, "Implementa algo");
+    app.update(Msg::Classified {
+        label: "Implementa algo".into(),
+        prompt: "Implementa algo".into(),
+        outcome: IntentOutcome::Resolved {
+            mode: InteractionMode::Execute,
+            high_risk: false,
+            via_jev: false,
+        },
+    });
+    assert!(matches!(app.mode, Mode::Confirm(_)));
+
+    let rendered = screen(&mut app, 80, 20);
+    assert!(rendered.contains("Confirmation required"), "{rendered}");
+    assert!(rendered.contains("Allow once"), "{rendered}");
+    assert!(rendered.contains("Cancel"), "{rendered}");
+
+    // Toggle from Cancel (default) to Allow once and press Enter.
+    press(&mut app, key(KeyCode::Left));
+    let effects = press(&mut app, key(KeyCode::Enter));
+    assert!(matches!(app.mode, Mode::Chat));
+    assert_eq!(
+        effects,
+        vec![Effect::RunGoal {
+            prompt: "Implementa algo".into(),
+            mode: InteractionMode::Execute,
+            allow_workspace_write: true,
+        }]
+    );
+}
+
+#[test]
+fn gentle_theme_renders_authentic_rgb_palette() {
+    let mut app = app();
+    send(&mut app, "/theme gentle");
+    send(&mut app, "/theme surface tinted");
+
+    let mut term = terminal(100, 24);
+    term.draw(|frame| ui::draw(frame, &mut app)).unwrap();
+    let buffer = term.backend().buffer();
+
+    assert_eq!(buffer[(0, 0)].bg, Color::Rgb(127, 180, 202));
+    assert_eq!(buffer[(99, 23)].bg, Color::Rgb(6, 8, 15));
+}
+
+// --- Feature 5.4-C: Live Activity Rail & Lazy Git Changes Viewer ----------
+
+#[test]
+fn activity_rail_renders_live_tasks_on_wide_terminal_and_hides_when_disabled() {
+    let mut app = app();
+    app.update(Msg::Progress(orchestrator::Event::Planning));
+    app.update(Msg::Progress(orchestrator::Event::PlanReady {
+        tasks: vec![
+            orchestrator::TaskSummary {
+                id: "t1".into(),
+                role: Role::Coder,
+                instruction: "Write theme module".into(),
+            },
+            orchestrator::TaskSummary {
+                id: "t2".into(),
+                role: Role::QaTester,
+                instruction: "Add unit tests".into(),
+            },
+        ],
+    }));
+    app.update(Msg::Progress(orchestrator::Event::TaskStarted {
+        id: "t1".into(),
+        role: Role::Coder,
+    }));
+    app.update(Msg::Progress(orchestrator::Event::TaskFinished {
+        id: "t1".into(),
+        success: true,
+    }));
+
+    let wide = screen(&mut app, 110, 24);
+    assert!(wide.contains("Activity"), "{wide}");
+    assert!(wide.contains("✓ [coder] t1"), "{wide}");
+    assert!(wide.contains("○ [qa] t2"), "{wide}");
+
+    let narrow = screen(&mut app, 80, 24);
+    assert!(!narrow.contains("Activity"), "{narrow}");
+
+    send(&mut app, "/theme rail off");
+    let wide_off = screen(&mut app, 110, 24);
+    assert!(!wide_off.contains("Activity"), "{wide_off}");
+}
+
+#[test]
+fn alt_g_and_changes_command_open_viewer_and_render_diff() {
+    let mut app = app();
+    let effects = press(&mut app, alt(KeyCode::Char('g')));
+    assert_eq!(effects, vec![Effect::LoadGitChanges]);
+    assert!(matches!(app.mode, Mode::Changes(_)));
+
+    let diff_effects = app.update(Msg::GitChangesLoaded(Ok(vec![
+        super::changes::ChangeEntry {
+            status: "M".into(),
+            path: "src/main.rs".into(),
+            untracked: false,
+        },
+    ])));
+    assert_eq!(
+        diff_effects,
+        vec![Effect::LoadGitDiff {
+            path: "src/main.rs".into(),
+            untracked: false,
+        }]
+    );
+
+    app.update(Msg::GitDiffLoaded {
+        path: "src/main.rs".into(),
+        result: Ok(vec![
+            "@@ -1,2 +1,3 @@".into(),
+            "-old line".into(),
+            "+new line".into(),
+        ]),
+    });
+    let rendered = screen(&mut app, 100, 24);
+    assert!(rendered.contains("Git Changes (Alt+G)"), "{rendered}");
+    assert!(rendered.contains("src/main.rs"), "{rendered}");
+    assert!(rendered.contains("+new line"), "{rendered}");
+
+    press(&mut app, key(KeyCode::Esc));
+    assert!(matches!(app.mode, Mode::Chat));
+
+    let cmd_effects = send(&mut app, "/changes");
+    assert_eq!(cmd_effects, vec![Effect::LoadGitChanges]);
+    assert!(matches!(app.mode, Mode::Changes(_)));
+}
+
+// --- Feature 5.4-D: Cost USD, sub pricing & ctx gauge ----------------------
+
+#[test]
+fn cost_displays_sub_tag_and_usd_estimates() {
+    let mut app = app();
+    let mut snap = snapshot();
+    snap.usage.insert(
+        ProviderId::ClaudeCode,
+        ProviderUsage {
+            calls: 1,
+            failures: 0,
+            input_tokens: 1_000,
+            output_tokens: 200,
+            reported_cost_micro_usd: 15_000,
+            estimated_cost_micro_usd: 15_000,
+        },
+    );
+    snap.usage.insert(
+        ProviderId::Deepseek,
+        ProviderUsage {
+            calls: 2,
+            failures: 0,
+            input_tokens: 100_000,
+            output_tokens: 20_000,
+            reported_cost_micro_usd: 0,
+            estimated_cost_micro_usd: 49_000,
+        },
+    );
+    app.update(Msg::Snapshot(Box::new(snap)));
+    send(&mut app, "/cost");
+
+    let text = &last(&app).text;
+    assert!(text.contains("$0.0150 (sub)"), "{text}");
+    assert!(text.contains("~$0.0490"), "{text}");
+}
+
+#[test]
+fn status_bar_shows_ctx_gauge_when_conversation_has_turns() {
+    let mut app = app();
+    app.conversation.push("hello", "world ".repeat(200));
+
+    let rendered = screen(&mut app, 100, 24);
+    assert!(rendered.contains("ctx ["), "{rendered}");
+    assert!(rendered.contains('%'), "{rendered}");
 }

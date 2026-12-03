@@ -13,16 +13,20 @@ use ratatui::crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModif
 use ratatui::style::Style;
 use ratatui_textarea::TextArea;
 
+use super::changes::{ChangeEntry, ChangesAction, ChangesViewer};
 use super::conversation::Conversation;
 use super::editor::{self, ConfigEditor};
 use super::login::{self, LoginWizard, Submission};
+use super::palette::{CommandPalette, PaletteAction};
 use super::picker::{self, ModelPicker, Target};
 use super::slash::{
     self, AttachTarget, AttachmentsAction, Command, CommandInfo, ConfigAction, DetectAction,
-    ModsAction, PermissionsAction, SkillsAction,
+    ModsAction, PermissionsAction, ProfileAction, SkillsAction, ThemeAction,
 };
+use super::theme::{self, Theme};
 use super::views;
 use crate::commands::describe;
+use crate::config::store::UiUpdate;
 use crate::config::{Config, ProviderId, Role};
 use crate::media::AttachmentSummary;
 use crate::orchestrator::{self, Report};
@@ -103,6 +107,34 @@ pub enum Mode {
     Login(Box<LoginWizard>),
     ModelPicker(Box<ModelPicker>),
     Editor(Box<ConfigEditor>),
+    Palette(Box<CommandPalette>),
+    Confirm(Box<ConfirmModal>),
+    Changes(Box<ChangesViewer>),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LiveTaskState {
+    Pending,
+    Running,
+    Done,
+    Failed,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LiveTask {
+    pub id: String,
+    pub role: Role,
+    pub instruction: String,
+    pub state: LiveTaskState,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConfirmModal {
+    pub label: String,
+    pub prompt: String,
+    pub mode: InteractionMode,
+    pub reason: String,
+    pub allow_selected: bool,
 }
 
 pub struct Busy {
@@ -134,6 +166,11 @@ pub enum Msg {
         outcome: IntentOutcome,
     },
     AttachmentsUpdated(Vec<AttachmentSummary>),
+    GitChangesLoaded(Result<Vec<ChangeEntry>, String>),
+    GitDiffLoaded {
+        path: String,
+        result: Result<Vec<String>, String>,
+    },
     Info(String),
     Failure(String),
 }
@@ -179,6 +216,15 @@ pub enum Effect {
     Attach(AttachTarget),
     Attachments(AttachmentsAction),
     MediaSetup,
+    SetUi(UiUpdate),
+    ApplyProfile(String),
+    SaveProfile(String),
+    DeleteProfile(String),
+    LoadGitChanges,
+    LoadGitDiff {
+        path: String,
+        untracked: bool,
+    },
 }
 
 /// How much of the findings `Effect::Detect` reports, and whether it acts.
@@ -188,13 +234,6 @@ pub enum DetectMode {
     Hint,
     Show,
     Apply,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct PendingExecution {
-    label: String,
-    prompt: String,
-    mode: InteractionMode,
 }
 
 pub struct App {
@@ -222,7 +261,8 @@ pub struct App {
     quit_armed: bool,
     /// The goal being worked on, saved to the conversation when it finishes.
     pending_goal: Option<String>,
-    pending_confirmation: Option<PendingExecution>,
+    pub live_tasks: Vec<LiveTask>,
+    pub phase_label: Option<String>,
 }
 
 impl App {
@@ -252,7 +292,8 @@ impl App {
             history_draft: String::new(),
             quit_armed: false,
             pending_goal: None,
-            pending_confirmation: None,
+            live_tasks: Vec::new(),
+            phase_label: None,
         }
     }
 
@@ -262,10 +303,12 @@ impl App {
         app.transcript.push(Entry::error(
             "Your config could not be loaded, so the editor is open. Fix it and press Ctrl+S.",
         ));
+        let dim = Theme::resolve(&app.config.ui.theme).dim;
         app.mode = Mode::Editor(Box::new(ConfigEditor::open(
             app.ctx.global_path.clone(),
             text,
             Some(problem),
+            dim,
         )));
         app
     }
@@ -294,11 +337,14 @@ impl App {
                 Vec::new()
             }
             Msg::Progress(event) => {
-                let line = describe(&event, &self.config.orchestrator.model);
-                if let Some(busy) = &mut self.busy {
-                    busy.label.clone_from(&line);
+                self.on_progress(&event);
+                if !matches!(event, orchestrator::Event::PlanReady { .. }) {
+                    let line = describe(&event, &self.config.orchestrator.model);
+                    if let Some(busy) = &mut self.busy {
+                        busy.label.clone_from(&line);
+                    }
+                    self.push(Entry::progress(line));
                 }
-                self.push(Entry::progress(line));
                 Vec::new()
             }
             Msg::Snapshot(snapshot) => {
@@ -312,10 +358,12 @@ impl App {
             Msg::EditorLoaded(result) => {
                 match result {
                     Ok(text) => {
+                        let dim = Theme::resolve(&self.config.ui.theme).dim;
                         self.mode = Mode::Editor(Box::new(ConfigEditor::open(
                             self.ctx.global_path.clone(),
                             &text,
                             None,
+                            dim,
                         )));
                     }
                     Err(error) => self.push(Entry::error(error)),
@@ -349,6 +397,20 @@ impl App {
             } => self.on_classified(label, prompt, outcome),
             Msg::AttachmentsUpdated(list) => {
                 self.attachments = list;
+                Vec::new()
+            }
+            Msg::GitChangesLoaded(result) => {
+                if let Mode::Changes(viewer) = &mut self.mode
+                    && let Some((path, untracked)) = viewer.set_entries(result)
+                {
+                    return vec![Effect::LoadGitDiff { path, untracked }];
+                }
+                Vec::new()
+            }
+            Msg::GitDiffLoaded { path, result } => {
+                if let Mode::Changes(viewer) = &mut self.mode {
+                    viewer.set_diff(path, result);
+                }
                 Vec::new()
             }
             Msg::Info(text) => {
@@ -388,6 +450,7 @@ impl App {
             Mode::Login(wizard) => wizard.paste(text),
             Mode::ModelPicker(picker) => picker.paste(text),
             Mode::Editor(editor) => editor.paste(text),
+            Mode::Palette(_) | Mode::Confirm(_) | Mode::Changes(_) => {}
         }
     }
 
@@ -419,6 +482,80 @@ impl App {
                     Vec::new()
                 }
             },
+            Mode::Palette(palette) => match palette.handle_key(key) {
+                PaletteAction::Continue => Vec::new(),
+                PaletteAction::Close => {
+                    self.mode = Mode::Chat;
+                    Vec::new()
+                }
+                PaletteAction::Run(cmd) => {
+                    self.mode = Mode::Chat;
+                    self.submit_line(cmd)
+                }
+            },
+            Mode::Confirm(_) => self.confirm_key(key),
+            Mode::Changes(viewer) => match viewer.handle_key(key) {
+                ChangesAction::Continue => Vec::new(),
+                ChangesAction::Close => {
+                    self.mode = Mode::Chat;
+                    Vec::new()
+                }
+                ChangesAction::Refresh => vec![Effect::LoadGitChanges],
+                ChangesAction::LoadDiff { path, untracked } => {
+                    vec![Effect::LoadGitDiff { path, untracked }]
+                }
+            },
+        }
+    }
+
+    fn confirm_key(&mut self, key: KeyEvent) -> Vec<Effect> {
+        let Mode::Confirm(modal) = &mut self.mode else {
+            return Vec::new();
+        };
+        if is_ctrl(&key, 'c') || key.code == KeyCode::Esc {
+            self.mode = Mode::Chat;
+            self.push(Entry::system("Action cancelled."));
+            return Vec::new();
+        }
+        match key.code {
+            KeyCode::Left
+            | KeyCode::Right
+            | KeyCode::Up
+            | KeyCode::Down
+            | KeyCode::Tab
+            | KeyCode::BackTab => {
+                modal.allow_selected = !modal.allow_selected;
+                Vec::new()
+            }
+            KeyCode::Char('y' | 'Y') => {
+                modal.allow_selected = true;
+                Vec::new()
+            }
+            KeyCode::Char('n' | 'N') => {
+                modal.allow_selected = false;
+                Vec::new()
+            }
+            KeyCode::Enter => {
+                let Mode::Confirm(modal) = std::mem::replace(&mut self.mode, Mode::Chat) else {
+                    return Vec::new();
+                };
+                if modal.allow_selected {
+                    self.pending_goal = Some(modal.label);
+                    self.busy = Some(Busy {
+                        label: "Starting...".to_owned(),
+                        since: Instant::now(),
+                    });
+                    vec![Effect::RunGoal {
+                        prompt: modal.prompt,
+                        mode: modal.mode,
+                        allow_workspace_write: true,
+                    }]
+                } else {
+                    self.push(Entry::system("Action cancelled."));
+                    Vec::new()
+                }
+            }
+            _ => Vec::new(),
         }
     }
 
@@ -498,6 +635,15 @@ impl App {
             self.input.insert_newline();
             self.after_edit();
             return Vec::new();
+        }
+        if is_ctrl(&key, 'p') {
+            self.mode = Mode::Palette(Box::new(CommandPalette::new(&self.config)));
+            return Vec::new();
+        }
+        if key.modifiers.contains(KeyModifiers::ALT) && matches!(key.code, KeyCode::Char('g' | 'G'))
+        {
+            self.mode = Mode::Changes(Box::new(ChangesViewer::loading()));
+            return vec![Effect::LoadGitChanges];
         }
 
         let popup = self.completions();
@@ -639,6 +785,10 @@ impl App {
         self.remember(&line);
         self.set_input("");
         self.scroll = 0;
+        self.submit_line(line)
+    }
+
+    fn submit_line(&mut self, line: String) -> Vec<Effect> {
         self.push(Entry::user(line.clone()));
 
         if line.starts_with('/') {
@@ -648,25 +798,6 @@ impl App {
                     self.push(Entry::error(error.to_string()));
                     Vec::new()
                 }
-            }
-        } else if let Some(pending) = self.pending_confirmation.take() {
-            if matches!(
-                line.to_ascii_lowercase().as_str(),
-                "y" | "yes" | "s" | "si" | "sí"
-            ) {
-                self.pending_goal = Some(pending.label);
-                self.busy = Some(Busy {
-                    label: "Starting...".to_owned(),
-                    since: Instant::now(),
-                });
-                vec![Effect::RunGoal {
-                    prompt: pending.prompt,
-                    mode: pending.mode,
-                    allow_workspace_write: true,
-                }]
-            } else {
-                self.push(Entry::system("Action cancelled."));
-                Vec::new()
             }
         } else {
             self.start_goal(line)
@@ -795,12 +926,14 @@ impl App {
                 PolicyDecision::RequireConfirmation { reason } => {
                     self.busy = None;
                     self.pending_goal = None;
-                    self.pending_confirmation = Some(PendingExecution {
+                    self.push(Entry::system(format!("{reason}\nProceed? [y/N]")));
+                    self.mode = Mode::Confirm(Box::new(ConfirmModal {
                         label,
                         prompt,
                         mode: resolved_mode,
-                    });
-                    self.push(Entry::system(format!("{reason}\nProceed? [y/N]")));
+                        reason,
+                        allow_selected: false,
+                    }));
                     return Vec::new();
                 }
                 PolicyDecision::Allow => {}
@@ -813,14 +946,16 @@ impl App {
                 PolicyDecision::RequireConfirmation { reason } => {
                     self.busy = None;
                     self.pending_goal = None;
-                    self.pending_confirmation = Some(PendingExecution {
-                        label,
-                        prompt,
-                        mode: resolved_mode,
-                    });
                     self.push(Entry::system(format!(
                         "{reason}\nProceed with workspace write access? [y/N]"
                     )));
+                    self.mode = Mode::Confirm(Box::new(ConfirmModal {
+                        label,
+                        prompt,
+                        mode: resolved_mode,
+                        reason,
+                        allow_selected: false,
+                    }));
                     return Vec::new();
                 }
                 PolicyDecision::Deny { reason } => {
@@ -852,6 +987,7 @@ impl App {
             return Vec::new();
         };
         self.busy = None;
+        self.phase_label = None;
         match result {
             Ok(report) => {
                 for entry in views::report_entries(&report) {
@@ -916,6 +1052,8 @@ impl App {
                     return Vec::new();
                 }
                 self.conversation.clear();
+                self.live_tasks.clear();
+                self.phase_label = None;
                 self.transcript = views::banner(
                     &Snapshot {
                         config: self.config.clone(),
@@ -983,14 +1121,19 @@ impl App {
             Command::Permissions(PermissionsAction::Reset) => {
                 self.interaction_mode = InteractionMode::Auto;
                 self.permission_mode = PermissionMode::Ask;
-                self.pending_confirmation = None;
+                if matches!(self.mode, Mode::Confirm(_)) {
+                    self.mode = Mode::Chat;
+                }
                 self.say("Reset interaction mode to `auto` and permissions to `ask`.".to_owned())
             }
             Command::Cancel => {
-                self.pending_confirmation = None;
+                if matches!(self.mode, Mode::Confirm(_)) {
+                    self.mode = Mode::Chat;
+                }
                 if self.busy.is_some() {
                     self.busy = None;
                     self.pending_goal = None;
+                    self.phase_label = None;
                     self.push(Entry::system("Cancelled active task."));
                     vec![Effect::CancelTask]
                 } else {
@@ -1000,6 +1143,58 @@ impl App {
             Command::Attach(target) => vec![Effect::Attach(target)],
             Command::Attachments(action) => vec![Effect::Attachments(action)],
             Command::MediaSetup => vec![Effect::MediaSetup],
+            Command::Theme(action) => match action {
+                ThemeAction::List => self.say(theme::describe(&self.config.ui)),
+                ThemeAction::SetPreset(name) => {
+                    self.config.ui.theme = name.clone();
+                    vec![Effect::SetUi(UiUpdate {
+                        theme: Some(name),
+                        ..Default::default()
+                    })]
+                }
+                ThemeAction::SetSurface(surface) => {
+                    self.config.ui.surface = surface;
+                    vec![Effect::SetUi(UiUpdate {
+                        surface: Some(surface),
+                        ..Default::default()
+                    })]
+                }
+                ThemeAction::SetCardStyle(card_style) => {
+                    self.config.ui.card_style = card_style;
+                    vec![Effect::SetUi(UiUpdate {
+                        card_style: Some(card_style),
+                        ..Default::default()
+                    })]
+                }
+                ThemeAction::SetDensity(density) => {
+                    self.config.ui.density = density;
+                    vec![Effect::SetUi(UiUpdate {
+                        density: Some(density),
+                        ..Default::default()
+                    })]
+                }
+                ThemeAction::SetShowRail(show_rail) => {
+                    self.config.ui.show_rail = show_rail;
+                    vec![Effect::SetUi(UiUpdate {
+                        show_rail: Some(show_rail),
+                        ..Default::default()
+                    })]
+                }
+            },
+            Command::Changes => {
+                self.mode = Mode::Changes(Box::new(ChangesViewer::loading()));
+                vec![Effect::LoadGitChanges]
+            }
+            Command::Palette => {
+                self.mode = Mode::Palette(Box::new(CommandPalette::new(&self.config)));
+                Vec::new()
+            }
+            Command::Profile(action) => match action {
+                ProfileAction::List => self.say(describe_profiles(&self.config)),
+                ProfileAction::Use(name) => vec![Effect::ApplyProfile(name)],
+                ProfileAction::Save(name) => vec![Effect::SaveProfile(name)],
+                ProfileAction::Delete(name) => vec![Effect::DeleteProfile(name)],
+            },
             Command::Quit => {
                 self.should_quit = true;
                 Vec::new()
@@ -1054,6 +1249,54 @@ impl App {
             history: self.conversation.full_text(),
         }]
     }
+
+    fn on_progress(&mut self, event: &orchestrator::Event) {
+        match event {
+            orchestrator::Event::Planning => {
+                self.live_tasks.clear();
+                self.phase_label = Some("Planning...".to_owned());
+            }
+            orchestrator::Event::Planned { tasks } => {
+                self.phase_label = Some(if *tasks == 0 {
+                    "Answering directly".to_owned()
+                } else {
+                    format!("Running {tasks} task(s)")
+                });
+            }
+            orchestrator::Event::PlanReady { tasks } => {
+                self.live_tasks = tasks
+                    .iter()
+                    .map(|t| LiveTask {
+                        id: t.id.clone(),
+                        role: t.role,
+                        instruction: t.instruction.clone(),
+                        state: LiveTaskState::Pending,
+                    })
+                    .collect();
+            }
+            orchestrator::Event::TaskStarted { id, .. } => {
+                if let Some(task) = self.live_tasks.iter_mut().find(|t| t.id == *id) {
+                    task.state = LiveTaskState::Running;
+                }
+            }
+            orchestrator::Event::TaskFinished { id, success } => {
+                if let Some(task) = self.live_tasks.iter_mut().find(|t| t.id == *id) {
+                    task.state = if *success {
+                        LiveTaskState::Done
+                    } else {
+                        LiveTaskState::Failed
+                    };
+                }
+            }
+            orchestrator::Event::Validating => {
+                self.phase_label = Some("Validating...".to_owned());
+            }
+            orchestrator::Event::Revising { tasks } => {
+                self.phase_label = Some(format!("Revising {tasks} task(s)"));
+            }
+            orchestrator::Event::FailedOver { .. } => {}
+        }
+    }
 }
 
 fn new_input() -> TextArea<'static> {
@@ -1065,4 +1308,31 @@ fn new_input() -> TextArea<'static> {
 
 fn is_ctrl(key: &KeyEvent, letter: char) -> bool {
     key.code == KeyCode::Char(letter) && key.modifiers.contains(KeyModifiers::CONTROL)
+}
+
+fn describe_profiles(config: &Config) -> String {
+    if config.profiles.is_empty() {
+        return "No saved profiles yet.\nUse `/profile save <name>` to snapshot your current orchestrator and role models.".to_owned();
+    }
+    let mut out = String::from("Saved model profiles:\n");
+    for (name, profile) in &config.profiles {
+        let orch = profile
+            .orchestrator
+            .as_ref()
+            .map(|o| format!("orch={}/{}", o.provider, o.model))
+            .unwrap_or_default();
+        let desc = profile.description.as_deref().unwrap_or("");
+        out.push_str(&format!(
+            "  - {name:<14} ({} roles{}) {}\n",
+            profile.roles.len(),
+            if orch.is_empty() {
+                String::new()
+            } else {
+                format!(", {orch}")
+            },
+            desc
+        ));
+    }
+    out.push_str("\nUsage: /profile [use <name> | save <name> | delete <name>]");
+    out
 }

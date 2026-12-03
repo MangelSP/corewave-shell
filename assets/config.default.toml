@@ -90,6 +90,16 @@ base_url = "https://api.typesafe.ai"
 model = "jev-latest"
 timeout_secs = 15
 
+# --- Visual Appearance -------------------------------------------------------
+# Color preset, surface background, card borders, and transcript spacing.
+# Change live inside the shell with `/theme`.
+[ui]
+theme = "corewave-dark"
+surface = "transparent"
+card_style = "rounded"
+density = "comfortable"
+show_rail = true
+
 # --- Providers ---------------------------------------------------------------
 
 [providers.anthropic]
@@ -170,6 +180,17 @@ model = "gpt-4o"
 [roles.local_bg]
 provider = "ollama"
 model = "qwen2.5-coder"
+
+# --- Model Profiles (switchable with `/profile use <name>`) ------------------
+# Save the current orchestrator + roles as a named profile with `/profile save <name>`.
+# [profiles.fast]
+# description = "Low-latency local/API mix"
+# [profiles.fast.orchestrator]
+# provider = "claude_code"
+# model = "claude-sonnet-4-6"
+# [profiles.fast.roles.coder]
+# provider = "deepseek"
+# model = "deepseek-chat"
 
 # --- Extensions --------------------------------------------------------------
 

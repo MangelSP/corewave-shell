@@ -155,6 +155,7 @@ impl Provider for OpenAiCompat {
             usage: Usage {
                 input_tokens: parsed.usage.prompt_tokens,
                 output_tokens: parsed.usage.completion_tokens,
+                cost_micro_usd: 0,
             },
             model: if parsed.model.is_empty() {
                 request.model.clone()

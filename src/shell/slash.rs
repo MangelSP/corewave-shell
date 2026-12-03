@@ -2,7 +2,10 @@
 
 use thiserror::Error;
 
-use crate::config::{ParseIdError, ProviderId, Role};
+use crate::config::{
+    BUILTIN_THEMES, CardStyle, ParseIdError, ProviderId, Role, SurfaceMode, UiDensity,
+    is_builtin_theme,
+};
 use crate::policy::{InteractionMode, PermissionMode};
 
 /// One line of `/help` and one entry of the completion popup.
@@ -106,6 +109,26 @@ pub const COMMANDS: &[CommandInfo] = &[
         "/media [setup]",
         "Inspect local OCR/video tools (no automatic installation)",
     ),
+    info(
+        "theme",
+        "/theme [list | <preset> | surface <transparent|tinted> | style <rounded|float|plain> | density <comfortable|compact> | rail <on|off>]",
+        "Switch color theme, surface, card style, density or rail",
+    ),
+    info(
+        "changes",
+        "/changes",
+        "Browse uncommitted Git changes (Alt+G)",
+    ),
+    info(
+        "palette",
+        "/palette",
+        "Open the searchable command palette (Ctrl+P)",
+    ),
+    info(
+        "profile",
+        "/profile [list | use <name> | save <name> | delete <name>]",
+        "List, apply, save, or delete model profiles",
+    ),
     info("quit", "/quit", "Leave cwsh"),
 ];
 
@@ -161,6 +184,24 @@ pub enum PermissionsAction {
     Reset,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ThemeAction {
+    List,
+    SetPreset(String),
+    SetSurface(SurfaceMode),
+    SetCardStyle(CardStyle),
+    SetDensity(UiDensity),
+    SetShowRail(bool),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ProfileAction {
+    List,
+    Use(String),
+    Save(String),
+    Delete(String),
+}
+
 /// What `/model <name>` or `/model <provider> <name>` asks for.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ModelChange {
@@ -196,6 +237,10 @@ pub enum Command {
     Attach(AttachTarget),
     Attachments(AttachmentsAction),
     MediaSetup,
+    Theme(ThemeAction),
+    Changes,
+    Palette,
+    Profile(ProfileAction),
     Cancel,
     Quit,
 }
@@ -297,6 +342,10 @@ pub fn parse(line: &str) -> Result<Command, ParseError> {
             [] | ["setup"] => Ok(Command::MediaSetup),
             _ => Err(ParseError::Usage(usage_of("media"))),
         },
+        "theme" => parse_theme(&args),
+        "changes" => no_args(Command::Changes, "changes"),
+        "palette" => no_args(Command::Palette, "palette"),
+        "profile" => parse_profile(&args),
         "quit" | "exit" => no_args(Command::Quit, "quit"),
         "config" => match args.as_slice() {
             [] => Ok(Command::Config(ConfigAction::Summary)),
@@ -335,6 +384,62 @@ pub fn parse(line: &str) -> Result<Command, ParseError> {
             _ => Err(ParseError::Usage(usage_of("swap"))),
         },
         other => Err(ParseError::Unknown(other.to_owned())),
+    }
+}
+
+fn parse_theme(args: &[&str]) -> Result<Command, ParseError> {
+    match args {
+        [] | ["list"] => Ok(Command::Theme(ThemeAction::List)),
+        ["surface", val] => val
+            .parse::<SurfaceMode>()
+            .map(|s| Command::Theme(ThemeAction::SetSurface(s)))
+            .map_err(|e: ParseIdError| ParseError::Invalid(e.to_string())),
+        ["style", val] => val
+            .parse::<CardStyle>()
+            .map(|c| Command::Theme(ThemeAction::SetCardStyle(c)))
+            .map_err(|e: ParseIdError| ParseError::Invalid(e.to_string())),
+        ["density", val] => val
+            .parse::<UiDensity>()
+            .map(|d| Command::Theme(ThemeAction::SetDensity(d)))
+            .map_err(|e: ParseIdError| ParseError::Invalid(e.to_string())),
+        ["rail", val] => match val.to_ascii_lowercase().as_str() {
+            "on" | "true" => Ok(Command::Theme(ThemeAction::SetShowRail(true))),
+            "off" | "false" => Ok(Command::Theme(ThemeAction::SetShowRail(false))),
+            _ => Err(ParseError::Invalid(format!(
+                "unknown rail value `{val}` (expected: on, off)"
+            ))),
+        },
+        [preset] => {
+            let lower = preset.to_ascii_lowercase();
+            if is_builtin_theme(&lower) {
+                Ok(Command::Theme(ThemeAction::SetPreset(lower)))
+            } else {
+                Err(ParseError::Invalid(format!(
+                    "unknown theme `{preset}` (expected one of: {})",
+                    BUILTIN_THEMES.join(", ")
+                )))
+            }
+        }
+        _ => Err(ParseError::Usage(usage_of("theme"))),
+    }
+}
+
+fn parse_profile(args: &[&str]) -> Result<Command, ParseError> {
+    match args {
+        [] | ["list"] => Ok(Command::Profile(ProfileAction::List)),
+        ["use", name] => Ok(Command::Profile(ProfileAction::Use(checked_name(
+            name, "profile",
+        )?))),
+        ["save", name] => Ok(Command::Profile(ProfileAction::Save(checked_name(
+            name, "profile",
+        )?))),
+        ["delete", name] => Ok(Command::Profile(ProfileAction::Delete(checked_name(
+            name, "profile",
+        )?))),
+        [name] => Ok(Command::Profile(ProfileAction::Use(checked_name(
+            name, "profile",
+        )?))),
+        _ => Err(ParseError::Usage(usage_of("profile"))),
     }
 }
 
@@ -596,5 +701,83 @@ mod tests {
         assert!(completions("build a thing").is_empty());
         assert!(completions("/swap co").is_empty());
         assert!(completions("/zzz").is_empty());
+    }
+
+    #[test]
+    fn parses_theme_commands_and_rejects_invalid_ones() {
+        assert_eq!(parse("/theme"), Ok(Command::Theme(ThemeAction::List)));
+        assert_eq!(parse("/theme list"), Ok(Command::Theme(ThemeAction::List)));
+        assert_eq!(
+            parse("/theme GENTLE-NEON"),
+            Ok(Command::Theme(ThemeAction::SetPreset("gentle-neon".into())))
+        );
+        assert_eq!(
+            parse("/theme surface tinted"),
+            Ok(Command::Theme(ThemeAction::SetSurface(SurfaceMode::Tinted)))
+        );
+        assert_eq!(
+            parse("/theme style float"),
+            Ok(Command::Theme(ThemeAction::SetCardStyle(CardStyle::Float)))
+        );
+        assert_eq!(
+            parse("/theme density compact"),
+            Ok(Command::Theme(ThemeAction::SetDensity(UiDensity::Compact)))
+        );
+        assert!(matches!(
+            parse("/theme nonexistent"),
+            Err(ParseError::Invalid(_))
+        ));
+        assert!(matches!(
+            parse("/theme surface glass"),
+            Err(ParseError::Invalid(_))
+        ));
+        assert!(matches!(parse("/theme a b c"), Err(ParseError::Usage(_))));
+    }
+
+    #[test]
+    fn parses_palette_profile_and_gentle_themes() {
+        assert_eq!(parse("/palette"), Ok(Command::Palette));
+        assert_eq!(
+            parse("/theme gentle"),
+            Ok(Command::Theme(ThemeAction::SetPreset("gentle".into())))
+        );
+        assert_eq!(
+            parse("/theme gentle-sexy"),
+            Ok(Command::Theme(ThemeAction::SetPreset("gentle-sexy".into())))
+        );
+        assert_eq!(parse("/profile"), Ok(Command::Profile(ProfileAction::List)));
+        assert_eq!(
+            parse("/profile list"),
+            Ok(Command::Profile(ProfileAction::List))
+        );
+        assert_eq!(
+            parse("/profile use fast"),
+            Ok(Command::Profile(ProfileAction::Use("fast".into())))
+        );
+        assert_eq!(
+            parse("/profile fast"),
+            Ok(Command::Profile(ProfileAction::Use("fast".into())))
+        );
+        assert_eq!(
+            parse("/profile save fast"),
+            Ok(Command::Profile(ProfileAction::Save("fast".into())))
+        );
+        assert_eq!(
+            parse("/profile delete fast"),
+            Ok(Command::Profile(ProfileAction::Delete("fast".into())))
+        );
+        assert!(matches!(
+            parse("/profile save BadName"),
+            Err(ParseError::Invalid(_))
+        ));
+        assert_eq!(parse("/changes"), Ok(Command::Changes));
+        assert_eq!(
+            parse("/theme rail off"),
+            Ok(Command::Theme(ThemeAction::SetShowRail(false)))
+        );
+        assert_eq!(
+            parse("/theme rail on"),
+            Ok(Command::Theme(ThemeAction::SetShowRail(true)))
+        );
     }
 }
