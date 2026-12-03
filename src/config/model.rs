@@ -21,16 +21,20 @@ pub enum ProviderId {
     Openai,
     Gemini,
     Junie,
+    ClaudeCode,
+    Antigravity,
     Ollama,
 }
 
 impl ProviderId {
-    pub const ALL: [ProviderId; 6] = [
+    pub const ALL: [ProviderId; 8] = [
         Self::Anthropic,
         Self::Deepseek,
         Self::Openai,
         Self::Gemini,
         Self::Junie,
+        Self::ClaudeCode,
+        Self::Antigravity,
         Self::Ollama,
     ];
 
@@ -41,8 +45,24 @@ impl ProviderId {
             Self::Openai => "openai",
             Self::Gemini => "gemini",
             Self::Junie => "junie",
+            Self::ClaudeCode => "claude_code",
+            Self::Antigravity => "antigravity",
             Self::Ollama => "ollama",
         }
+    }
+
+    /// True when a call spends the user's Anthropic quota (the API or the
+    /// Claude login behind Claude Code). Those are reserved for the
+    /// orchestrator unless `orchestrator.allow_fallback` is set.
+    pub fn spends_anthropic_quota(self) -> bool {
+        matches!(self, Self::Anthropic | Self::ClaudeCode)
+    }
+
+    /// Whether this provider can plan and review as the orchestrator. Junie
+    /// is an agent that edits files, not something that answers with a JSON
+    /// plan.
+    pub fn can_orchestrate(self) -> bool {
+        self != Self::Junie
     }
 
     /// True for HTTP providers that authenticate with an API key.
@@ -136,20 +156,24 @@ impl FromStr for Role {
     }
 }
 
-/// The principal orchestrator. Its provider is always Anthropic by design,
-/// so only the model and the fallback policy are configurable.
+/// The principal orchestrator: Claude Opus through the Anthropic API unless
+/// the user points it elsewhere (for example at `claude_code`, to use the
+/// Claude login already on the machine).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct OrchestratorConfig {
+    pub provider: ProviderId,
     pub model: String,
-    /// Allow Anthropic models to also serve worker roles (spends the
-    /// subscription quota the shell is meant to protect). Off by default.
+    /// Allow Anthropic models (API or Claude Code) to also serve worker roles
+    /// (spends the subscription quota the shell is meant to protect). Off by
+    /// default.
     pub allow_fallback: bool,
 }
 
 impl Default for OrchestratorConfig {
     fn default() -> Self {
         Self {
+            provider: ProviderId::Anthropic,
             model: DEFAULT_ORCHESTRATOR_MODEL.to_owned(),
             allow_fallback: false,
         }
@@ -243,11 +267,55 @@ pub struct McpConfig {
     pub servers: BTreeMap<String, McpServerConfig>,
 }
 
+/// How much conversation history and how much of each result a prompt
+/// carries. The model's context window can only lower these; see
+/// `runtime::context`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ContextConfig {
+    /// Tokens kept free for the model's reply when sizing a prompt.
+    pub reserve_output_tokens: u32,
+    /// Most tokens of earlier conversation sent with a goal, however large
+    /// the window is. This is what keeps a long session from costing more
+    /// and more.
+    pub max_history_tokens: u32,
+    /// Most of the window (in percent) the history may take.
+    pub history_percent: u8,
+    /// Context window in tokens per model, for models `cwsh` does not know,
+    /// or to correct a built-in figure. Keys are `model` or `provider/model`.
+    pub windows: BTreeMap<String, u64>,
+}
+
+impl Default for ContextConfig {
+    fn default() -> Self {
+        Self {
+            reserve_output_tokens: 4_096,
+            max_history_tokens: 4_000,
+            history_percent: 25,
+            windows: BTreeMap::new(),
+        }
+    }
+}
+
+/// What to do when the provider serving a role has trouble of its own (rate
+/// limit, server error, network, timeout). Only ever moves to a *different*
+/// provider you listed yourself; it is not a way to rotate accounts of one
+/// provider around its limits. Global config only: a project file cannot set it.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct FailoverConfig {
+    pub enabled: bool,
+    /// Per role, the providers to try next, in order.
+    pub chains: BTreeMap<Role, Vec<RoleAssignment>>,
+}
+
 /// The full, merged configuration.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Config {
     pub orchestrator: OrchestratorConfig,
+    pub context: ContextConfig,
+    pub failover: FailoverConfig,
     pub providers: BTreeMap<ProviderId, ProviderConfig>,
     pub roles: BTreeMap<Role, RoleAssignment>,
     pub skills: SkillsConfig,
@@ -259,6 +327,8 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             orchestrator: OrchestratorConfig::default(),
+            context: ContextConfig::default(),
+            failover: FailoverConfig::default(),
             providers: default_providers(),
             roles: default_roles(),
             skills: SkillsConfig::default(),
@@ -300,6 +370,20 @@ fn default_providers() -> BTreeMap<ProviderId, ProviderConfig> {
             ProviderId::Junie,
             ProviderConfig {
                 command: Some("junie".to_owned()),
+                ..ProviderConfig::default()
+            },
+        ),
+        (
+            ProviderId::ClaudeCode,
+            ProviderConfig {
+                command: Some("claude".to_owned()),
+                ..ProviderConfig::default()
+            },
+        ),
+        (
+            ProviderId::Antigravity,
+            ProviderConfig {
+                command: Some("agy".to_owned()),
                 ..ProviderConfig::default()
             },
         ),
@@ -359,6 +443,56 @@ impl Config {
         if self.orchestrator.model.trim().is_empty() {
             problems.push("orchestrator.model must not be empty".to_owned());
         }
+        if !self.orchestrator.provider.can_orchestrate() {
+            problems.push(format!(
+                "orchestrator.provider cannot be `{}`: it edits files and cannot plan; \
+                 use anthropic, claude_code, openai, gemini or deepseek",
+                self.orchestrator.provider
+            ));
+        }
+
+        if !(1..=100).contains(&self.context.history_percent) {
+            problems.push("context.history_percent must be between 1 and 100".to_owned());
+        }
+        if self.context.max_history_tokens == 0 {
+            problems.push("context.max_history_tokens must be at least 1".to_owned());
+        }
+        for (model, tokens) in &self.context.windows {
+            if *tokens == 0 {
+                problems.push(format!("context.windows.\"{model}\" must be at least 1"));
+            }
+        }
+
+        for (role, chain) in &self.failover.chains {
+            let primary = self.roles.get(role).map(|assignment| assignment.provider);
+            let mut seen = Vec::new();
+            for entry in chain {
+                if entry.model.trim().is_empty() {
+                    problems.push(format!("failover.chains.{role}: a model must not be empty"));
+                }
+                if Some(entry.provider) == primary {
+                    problems.push(format!(
+                        "failover.chains.{role} lists {}, which already serves {role}: \
+                         failover goes to a different provider",
+                        entry.provider
+                    ));
+                }
+                if seen.contains(&entry.provider) {
+                    problems.push(format!(
+                        "failover.chains.{role} lists {} twice",
+                        entry.provider
+                    ));
+                }
+                seen.push(entry.provider);
+                if entry.provider.spends_anthropic_quota() && !self.orchestrator.allow_fallback {
+                    problems.push(format!(
+                        "failover.chains.{role} uses {}, which is reserved for the \
+                         orchestrator; set orchestrator.allow_fallback = true to allow it",
+                        entry.provider
+                    ));
+                }
+            }
+        }
 
         for (id, provider) in &self.providers {
             if provider.max_concurrency == Some(0) {
@@ -370,10 +504,11 @@ impl Config {
             if assignment.model.trim().is_empty() {
                 problems.push(format!("roles.{role}.model must not be empty"));
             }
-            if assignment.provider == ProviderId::Anthropic && !self.orchestrator.allow_fallback {
+            if assignment.provider.spends_anthropic_quota() && !self.orchestrator.allow_fallback {
                 problems.push(format!(
-                    "roles.{role} uses anthropic, which is reserved for the orchestrator; \
-                     set orchestrator.allow_fallback = true to allow it"
+                    "roles.{role} uses {}, which is reserved for the orchestrator; \
+                     set orchestrator.allow_fallback = true to allow it",
+                    assignment.provider
                 ));
             }
         }
@@ -389,17 +524,44 @@ impl Config {
     pub fn warnings(&self) -> Vec<String> {
         let mut warnings = Vec::new();
 
-        if let Some(anthropic) = self.providers.get(&ProviderId::Anthropic)
-            && !anthropic.enabled
+        let orchestrator = self.orchestrator.provider;
+        if self
+            .providers
+            .get(&orchestrator)
+            .is_some_and(|provider| !provider.enabled)
         {
-            warnings.push("providers.anthropic is disabled; the orchestrator cannot run".into());
+            warnings.push(format!(
+                "providers.{orchestrator} is disabled; the orchestrator cannot run"
+            ));
         }
 
         for (id, provider) in &self.providers {
-            if provider.enabled && id.uses_api_key() && provider.resolve_api_key().is_none() {
+            if provider.enabled
+                && id.uses_api_key()
+                && provider.resolve_api_key().is_none()
+                && self.is_in_use(*id)
+            {
                 warnings.push(format!(
                     "providers.{id} is enabled but no API key was found (run /login or set the env var)"
                 ));
+            }
+        }
+
+        if self.failover.enabled && self.failover.chains.values().all(Vec::is_empty) {
+            warnings.push("failover.enabled is true but no failover.chains are set".into());
+        }
+        for (role, chain) in &self.failover.chains {
+            for entry in chain {
+                let enabled = self
+                    .providers
+                    .get(&entry.provider)
+                    .is_some_and(|provider| provider.enabled);
+                if !enabled {
+                    warnings.push(format!(
+                        "failover.chains.{role} lists `{}`, which is disabled",
+                        entry.provider
+                    ));
+                }
             }
         }
 
@@ -417,6 +579,20 @@ impl Config {
         }
 
         warnings
+    }
+
+    /// Whether anything is pointed at `provider`: the orchestrator, a role or a
+    /// failover entry. A provider nothing uses (Anthropic, once the
+    /// orchestrator runs on Claude Code) is not worth a missing-key warning.
+    fn is_in_use(&self, provider: ProviderId) -> bool {
+        self.orchestrator.provider == provider
+            || self.roles.values().any(|role| role.provider == provider)
+            || self
+                .failover
+                .chains
+                .values()
+                .flatten()
+                .any(|entry| entry.provider == provider)
     }
 
     /// A copy that is safe to print: inline API keys are masked.

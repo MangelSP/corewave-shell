@@ -34,8 +34,8 @@ pub const COMMANDS: &[CommandInfo] = &[
     ),
     info(
         "model",
-        "/model [name]",
-        "Show the models in use, or set the orchestrator's model",
+        "/model [provider] [name]",
+        "Show the models in use, or set the orchestrator's model (and provider)",
     ),
     info(
         "swap",
@@ -68,6 +68,11 @@ pub const COMMANDS: &[CommandInfo] = &[
         "/mods [toggle <name>]",
         "List mods, or switch one on or off",
     ),
+    info(
+        "detect",
+        "/detect [apply]",
+        "Find the AI tools installed here, or enable the ones cwsh can use",
+    ),
     info("mcp", "/mcp", "List configured MCP servers"),
     info("quit", "/quit", "Leave cwsh"),
 ];
@@ -88,10 +93,25 @@ pub enum SkillsAction {
     Run { name: String, args: String },
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DetectAction {
+    /// List what was found and what `Apply` would change.
+    Show,
+    Apply,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ModsAction {
     List,
     Toggle(String),
+}
+
+/// What `/model <name>` or `/model <provider> <name>` asks for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ModelChange {
+    /// `None` keeps the orchestrator's current provider.
+    pub provider: Option<ProviderId>,
+    pub model: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -99,7 +119,7 @@ pub enum Command {
     Help,
     Login,
     Config(ConfigAction),
-    Model(Option<String>),
+    Model(Option<ModelChange>),
     Swap {
         role: Role,
         provider: ProviderId,
@@ -111,6 +131,7 @@ pub enum Command {
     Cost,
     Skills(SkillsAction),
     Mods(ModsAction),
+    Detect(DetectAction),
     Mcp,
     Quit,
 }
@@ -167,6 +188,11 @@ pub fn parse(line: &str) -> Result<Command, ParseError> {
             )?))),
             _ => Err(ParseError::Usage(usage_of("mods"))),
         },
+        "detect" => match args.as_slice() {
+            [] => Ok(Command::Detect(DetectAction::Show)),
+            ["apply"] => Ok(Command::Detect(DetectAction::Apply)),
+            _ => Err(ParseError::Usage(usage_of("detect"))),
+        },
         "mcp" => no_args(Command::Mcp, "mcp"),
         "quit" | "exit" => no_args(Command::Quit, "quit"),
         "config" => match args.as_slice() {
@@ -178,7 +204,18 @@ pub fn parse(line: &str) -> Result<Command, ParseError> {
         },
         "model" => match args.as_slice() {
             [] => Ok(Command::Model(None)),
-            [model] => Ok(Command::Model(Some((*model).to_owned()))),
+            [model] => Ok(Command::Model(Some(ModelChange {
+                provider: None,
+                model: (*model).to_owned(),
+            }))),
+            [provider, model] => Ok(Command::Model(Some(ModelChange {
+                provider: Some(
+                    provider
+                        .parse()
+                        .map_err(|error: ParseIdError| ParseError::Invalid(error.to_string()))?,
+                ),
+                model: (*model).to_owned(),
+            }))),
             _ => Err(ParseError::Usage(usage_of("model"))),
         },
         "swap" => match args.as_slice() {
@@ -312,9 +349,37 @@ mod tests {
         assert_eq!(parse("/model"), Ok(Command::Model(None)));
         assert_eq!(
             parse("/model claude-opus-5-6"),
-            Ok(Command::Model(Some("claude-opus-5-6".into())))
+            Ok(Command::Model(Some(ModelChange {
+                provider: None,
+                model: "claude-opus-5-6".into()
+            })))
         );
-        assert!(matches!(parse("/model a b"), Err(ParseError::Usage(_))));
+        assert!(matches!(parse("/model a b c"), Err(ParseError::Usage(_))));
+    }
+
+    #[test]
+    fn model_can_name_the_provider_too() {
+        assert_eq!(
+            parse("/model claude_code claude-opus-5-5"),
+            Ok(Command::Model(Some(ModelChange {
+                provider: Some(ProviderId::ClaudeCode),
+                model: "claude-opus-5-5".into()
+            })))
+        );
+        assert!(matches!(
+            parse("/model nope claude-opus-5-5"),
+            Err(ParseError::Invalid(_))
+        ));
+    }
+
+    #[test]
+    fn detect_lists_or_applies() {
+        assert_eq!(parse("/detect"), Ok(Command::Detect(DetectAction::Show)));
+        assert_eq!(
+            parse("/detect apply"),
+            Ok(Command::Detect(DetectAction::Apply))
+        );
+        assert!(matches!(parse("/detect now"), Err(ParseError::Usage(_))));
     }
 
     #[test]

@@ -7,7 +7,7 @@ use ratatui::backend::TestBackend;
 use ratatui::crossterm::event::{Event, KeyCode, KeyEventKind};
 use ratatui::style::Color;
 
-use super::app::{App, Effect, Entry, Kind, Mode, Msg, Snapshot};
+use super::app::{App, DetectMode, Effect, Entry, Kind, Mode, Msg, Snapshot};
 use super::login::Submission;
 use super::testutil::{
     alt, app, context, ctrl, input_text, key, press, screen, send, snapshot, write,
@@ -429,7 +429,10 @@ fn model_shows_the_table_or_changes_the_orchestrator() {
     let effects = send(&mut app, "/model claude-opus-5-6");
     assert_eq!(
         effects,
-        vec![Effect::SetOrchestratorModel("claude-opus-5-6".into())]
+        vec![Effect::SetOrchestrator {
+            provider: None,
+            model: "claude-opus-5-6".into()
+        }]
     );
 }
 
@@ -1083,4 +1086,121 @@ fn the_snapshot_type_is_cloneable_for_the_banner() {
     let snap: Snapshot = snapshot();
     let _ = BTreeMap::<ProviderId, String>::new();
     assert!(!views::banner(&snap, "test").is_empty());
+}
+
+#[test]
+fn the_orchestrator_problem_does_not_say_run_login_twice() {
+    let missing_key = "no API key for `anthropic` (run /login or set its api_key_env variable)";
+    let text = views::orchestrator_problem(ProviderId::Anthropic, missing_key);
+    assert_eq!(text.matches("/login").count(), 1, "{text}");
+
+    let disabled = "provider `claude_code` is disabled (enable it in the config)";
+    let text = views::orchestrator_problem(ProviderId::ClaudeCode, disabled);
+    assert!(text.contains("/model <provider> <model>"), "{text}");
+}
+
+#[test]
+fn detect_asks_the_runner_to_look_and_apply_asks_it_to_enable() {
+    let mut app = app();
+
+    assert_eq!(
+        send(&mut app, "/detect"),
+        vec![Effect::Detect(DetectMode::Show)]
+    );
+    assert_eq!(
+        send(&mut app, "/detect apply"),
+        vec![Effect::Detect(DetectMode::Apply)]
+    );
+}
+
+#[test]
+fn setup_is_needed_only_when_the_orchestrator_cannot_run() {
+    let mut app = app();
+    assert!(!app.needs_setup());
+
+    let mut snap = snapshot();
+    snap.unavailable
+        .insert(ProviderId::Anthropic, "no API key".into());
+    app.update(Msg::Snapshot(Box::new(snap)));
+
+    assert!(app.needs_setup());
+}
+
+// --- the history budget follows the orchestrator's window --------------------
+
+#[test]
+fn a_big_window_keeps_the_usual_history_budget() {
+    let app = app();
+
+    // 4,000 tokens, as before this was model-aware.
+    assert_eq!(app.history_budget_chars(""), 16_000);
+}
+
+#[test]
+fn a_small_window_shrinks_the_history_budget() {
+    let mut app = app();
+    app.config
+        .context
+        .windows
+        .insert(app.config.orchestrator.model.clone(), 6_000);
+
+    let budget = app.history_budget_chars("");
+
+    // 6000 - 1500 reserved - 2000 system = 2500 tokens of room, but 25% of the
+    // window is 1500 tokens, and that is what binds.
+    assert_eq!(budget, 6_000);
+    // A goal long enough to eat into the room leaves less for history.
+    assert!(app.history_budget_chars(&"x".repeat(8_000)) < budget);
+}
+
+#[test]
+fn context_shows_the_window_and_where_the_figure_comes_from() {
+    let mut app = app();
+
+    send(&mut app, "/context");
+    let built_in = last(&app).text.clone();
+    assert!(
+        built_in.contains("Window of anthropic/claude-opus-5-5"),
+        "{built_in}"
+    );
+    assert!(built_in.contains("conservative built-in"), "{built_in}");
+
+    app.config
+        .context
+        .windows
+        .insert("claude-opus-5-5".into(), 123_456);
+    send(&mut app, "/context");
+    assert!(
+        last(&app)
+            .text
+            .contains("123456 tokens, set in [context.windows]")
+    );
+
+    app.config.orchestrator.model = "mystery-model".into();
+    app.config.orchestrator.provider = ProviderId::Antigravity;
+    send(&mut app, "/context");
+    assert!(
+        last(&app)
+            .text
+            .contains("nothing is known about this model")
+    );
+}
+
+#[test]
+fn context_warns_when_history_is_close_to_its_budget() {
+    let mut app = app();
+    app.config.orchestrator.provider = ProviderId::Ollama;
+    app.config.orchestrator.model = "tiny".into();
+    for index in 0..10 {
+        app.conversation
+            .push(format!("goal {index}"), "y".repeat(2_000));
+    }
+
+    send(&mut app, "/context");
+
+    assert!(
+        last(&app).text.contains("close to its budget"),
+        "{}",
+        last(&app).text
+    );
 }

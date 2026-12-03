@@ -7,12 +7,17 @@
 //!   started with; the next call sees the new one.
 //! - **Local models.** Every provider has a `tokio::sync::Semaphore`
 //!   (Ollama defaults to 1 permit) so a CPU-only server is never saturated.
+//! - **Failover.** When `failover.enabled` is on and a role's provider has
+//!   trouble of its own (rate limit, server error, network, timeout), the
+//!   next *different* provider in that role's chain serves the call. Anything
+//!   else, such as a bad key, is reported as it is.
 //! - **CLI tools.** Providers that edit files (Junie) also take a per-workspace
 //!   `Mutex`, so two agents never write the same directory at once.
 //!
 //! Lock order is always workspace mutex, then semaphore. A request that waits
 //! for a directory therefore never holds a concurrency slot.
 
+pub mod context;
 mod locks;
 mod usage;
 
@@ -52,8 +57,12 @@ pub enum RuntimeError {
     #[error("cannot swap: {0}")]
     InvalidSwap(String),
 
-    #[error("invalid orchestrator model: {0}")]
-    InvalidModel(String),
+    #[error("invalid orchestrator: {0}")]
+    InvalidOrchestrator(String),
+
+    /// Failover was tried and no provider in the chain could serve the role.
+    #[error("`{role}` failed on every provider it was tried on: {summary}")]
+    FailedEverywhere { role: Role, summary: String },
 }
 
 /// What a successful [`RuntimeManager::swap`] changed.
@@ -66,11 +75,21 @@ pub struct SwapOutcome {
     pub note: Option<String>,
 }
 
+/// A provider that failed before another one served the call.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FailedAttempt {
+    pub assignment: RoleAssignment,
+    pub reason: String,
+}
+
 /// A finished role call plus who answered it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RoleOutput {
     pub assignment: RoleAssignment,
     pub completion: Completion,
+    /// Providers that failed first, in order. Empty unless failover was
+    /// needed.
+    pub failed_over: Vec<FailedAttempt>,
 }
 
 struct State {
@@ -149,6 +168,8 @@ impl State {
 fn default_concurrency(id: ProviderId) -> usize {
     match id {
         ProviderId::Ollama | ProviderId::Junie => 1,
+        // Each call is a whole `claude` process on the user's own login.
+        ProviderId::ClaudeCode | ProviderId::Antigravity => 2,
         _ => DEFAULT_CONCURRENCY,
     }
 }
@@ -240,14 +261,16 @@ impl RuntimeManager {
     }
 
     pub async fn orchestrator_model(&self) -> String {
-        self.inner
-            .state
-            .read()
-            .await
-            .config
-            .orchestrator
-            .model
-            .clone()
+        self.orchestrator().await.model
+    }
+
+    /// Who plans and reviews right now.
+    pub async fn orchestrator(&self) -> RoleAssignment {
+        let state = self.inner.state.read().await;
+        RoleAssignment {
+            provider: state.config.orchestrator.provider,
+            model: state.config.orchestrator.model.clone(),
+        }
     }
 
     /// Points `role` at another provider and model, and saves it.
@@ -270,12 +293,11 @@ impl RuntimeManager {
         // Held until the end, so two swaps cannot interleave.
         let mut state = self.inner.state.write().await;
 
-        if provider == ProviderId::Anthropic && !state.config.orchestrator.allow_fallback {
-            return Err(RuntimeError::InvalidSwap(
-                "anthropic is reserved for the orchestrator; set \
+        if provider.spends_anthropic_quota() && !state.config.orchestrator.allow_fallback {
+            return Err(RuntimeError::InvalidSwap(format!(
+                "{provider} is reserved for the orchestrator; set \
                  orchestrator.allow_fallback = true to use it for a role"
-                    .into(),
-            ));
+            )));
         }
         state.target(provider)?;
 
@@ -309,26 +331,51 @@ impl RuntimeManager {
         })
     }
 
-    /// Changes the orchestrator's model and saves it. Returns the previous
-    /// model. Same order as [`RuntimeManager::swap`]: validate, write, apply.
-    pub async fn set_orchestrator_model(&self, model: &str) -> Result<String, RuntimeError> {
+    /// Changes the orchestrator's model, and its provider when one is given,
+    /// and saves it. Returns what it was before. Same order as
+    /// [`RuntimeManager::swap`]: validate, write, apply.
+    pub async fn set_orchestrator(
+        &self,
+        provider: Option<ProviderId>,
+        model: &str,
+    ) -> Result<RoleAssignment, RuntimeError> {
         let model = model.trim();
         if model.is_empty() {
-            return Err(RuntimeError::InvalidModel("it must not be empty".into()));
+            return Err(RuntimeError::InvalidOrchestrator(
+                "the model must not be empty".into(),
+            ));
         }
 
         let mut state = self.inner.state.write().await;
 
+        let current = state.config.orchestrator.provider;
+        let provider = provider.unwrap_or(current);
+        if !provider.can_orchestrate() {
+            return Err(RuntimeError::InvalidOrchestrator(format!(
+                "{provider} edits files and cannot plan; use anthropic, claude_code, \
+                 openai, gemini or deepseek"
+            )));
+        }
+        if provider != current {
+            // Moving to another provider needs it to work; a model change
+            // does not (the banner already says when the current one cannot).
+            state.target(provider)?;
+        }
+
         let path = self.inner.config_path.clone();
         let saved_model = model.to_owned();
-        tokio::task::spawn_blocking(move || store::set_orchestrator_model(&path, &saved_model))
-            .await
-            .expect("the config writer panicked")?;
+        tokio::task::spawn_blocking(move || {
+            store::set_orchestrator(&path, Some(provider), &saved_model)
+        })
+        .await
+        .expect("the config writer panicked")?;
 
-        Ok(std::mem::replace(
-            &mut state.config.orchestrator.model,
-            model.to_owned(),
-        ))
+        let previous = RoleAssignment {
+            provider: current,
+            model: std::mem::replace(&mut state.config.orchestrator.model, model.to_owned()),
+        };
+        state.config.orchestrator.provider = provider;
+        Ok(previous)
     }
 
     /// Switches a mod on or off and saves it. Same order as
@@ -347,34 +394,106 @@ impl RuntimeManager {
     }
 
     /// Runs `request` on whoever serves `role`. The request's `model` is
-    /// replaced by the role's model.
+    /// replaced by the role's model (or by the one of the failover entry that
+    /// ends up serving it).
+    ///
+    /// With failover on, a provider that has trouble of its own is followed
+    /// by the next different provider in the role's chain, once each. Any
+    /// other failure ends the call as it is, and with failover off, or no
+    /// chain, the first error is returned unchanged.
     pub async fn run_role(
         &self,
         role: Role,
-        mut request: CompletionRequest,
+        request: CompletionRequest,
     ) -> Result<RoleOutput, RuntimeError> {
         // Resolve under the read lock, then release it before any I/O so a
         // swap never waits for a slow model.
-        let (assignment, target) = {
+        let mut candidates = {
             let state = self.inner.state.read().await;
-            let assignment = state
+            let primary = state
                 .config
                 .roles
                 .get(&role)
                 .cloned()
                 .expect("normalize() guarantees every role is assigned");
-            let target = state.target(assignment.provider)?;
-            (assignment, target)
+            let mut chain = vec![primary];
+            if state.config.failover.enabled {
+                for entry in state
+                    .config
+                    .failover
+                    .chains
+                    .get(&role)
+                    .into_iter()
+                    .flatten()
+                {
+                    if chain.iter().all(|seen| seen.provider != entry.provider) {
+                        chain.push(entry.clone());
+                    }
+                }
+            }
+            chain
+                .into_iter()
+                .map(|assignment| {
+                    let target = state.target(assignment.provider);
+                    (assignment, target)
+                })
+                .collect::<Vec<_>>()
+                .into_iter()
         };
-        request.model.clone_from(&assignment.model);
-        let completion = self.execute(target, request).await?;
-        Ok(RoleOutput {
-            assignment,
-            completion,
+
+        let (primary, target) = candidates.next().expect("a role always has a provider");
+        // As ever, a primary that cannot run is reported, not worked around.
+        let target = target?;
+        // A fallback that cannot run (disabled, no key) is just skipped.
+        let attempts = std::iter::once((primary, target))
+            .chain(candidates.filter_map(|(assignment, target)| Some((assignment, target.ok()?))));
+
+        let mut failures: Vec<(RoleAssignment, RuntimeError)> = Vec::new();
+        for (assignment, target) in attempts {
+            let mut attempt = request.clone();
+            attempt.model.clone_from(&assignment.model);
+            match self.execute(target, attempt).await {
+                Ok(completion) => {
+                    let failed_over = failures
+                        .into_iter()
+                        .map(|(assignment, error)| FailedAttempt {
+                            assignment,
+                            reason: error.to_string(),
+                        })
+                        .collect();
+                    return Ok(RoleOutput {
+                        assignment,
+                        completion,
+                        failed_over,
+                    });
+                }
+                Err(error) => {
+                    let worth_trying_another = matches!(
+                        &error,
+                        RuntimeError::Provider(provider) if provider.is_failover_worthy()
+                    );
+                    failures.push((assignment, error));
+                    if !worth_trying_another {
+                        break;
+                    }
+                }
+            }
+        }
+
+        if failures.len() == 1 {
+            return Err(failures.remove(0).1);
+        }
+        Err(RuntimeError::FailedEverywhere {
+            role,
+            summary: failures
+                .iter()
+                .map(|(assignment, error)| format!("{}: {error}", assignment.provider))
+                .collect::<Vec<_>>()
+                .join("; "),
         })
     }
 
-    /// Runs `request` on the orchestrator (always Anthropic, whatever
+    /// Runs `request` on the orchestrator (`orchestrator.provider`, whatever
     /// `allow_fallback` says). The request's `model` is replaced by
     /// `orchestrator.model`.
     pub async fn run_orchestrator(
@@ -384,7 +503,7 @@ impl RuntimeManager {
         let target = {
             let state = self.inner.state.read().await;
             request.model.clone_from(&state.config.orchestrator.model);
-            state.target(ProviderId::Anthropic)?
+            state.target(state.config.orchestrator.provider)?
         };
         self.execute(target, request).await
     }

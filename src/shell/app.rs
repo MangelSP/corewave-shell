@@ -16,12 +16,15 @@ use ratatui_textarea::TextArea;
 use super::conversation::Conversation;
 use super::editor::{self, ConfigEditor};
 use super::login::{self, LoginWizard, Submission};
-use super::slash::{self, Command, CommandInfo, ConfigAction, ModsAction, SkillsAction};
+use super::slash::{
+    self, Command, CommandInfo, ConfigAction, DetectAction, ModsAction, SkillsAction,
+};
 use super::views;
 use crate::commands::describe;
 use crate::config::{Config, ProviderId, Role};
 use crate::orchestrator::{self, Report};
 use crate::runtime::ProviderUsage;
+use crate::runtime::context::{self, Window};
 
 /// Lines moved by PageUp / PageDown.
 const PAGE: usize = 10;
@@ -132,7 +135,10 @@ pub enum Effect {
         provider: ProviderId,
         model: String,
     },
-    SetOrchestratorModel(String),
+    SetOrchestrator {
+        provider: Option<ProviderId>,
+        model: String,
+    },
     SaveLogin(Submission),
     OpenEditor,
     SaveConfig(String),
@@ -147,6 +153,16 @@ pub enum Effect {
     },
     ListMods,
     ToggleMod(String),
+    Detect(DetectMode),
+}
+
+/// How much of the findings `Effect::Detect` reports, and whether it acts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DetectMode {
+    /// One line, shown on start when nothing can orchestrate yet.
+    Hint,
+    Show,
+    Apply,
 }
 
 pub struct App {
@@ -532,11 +548,48 @@ impl App {
         }
     }
 
+    /// The context window of whoever plans and reviews right now.
+    pub fn orchestrator_window(&self) -> Window {
+        context::window(
+            self.config.orchestrator.provider,
+            &self.config.orchestrator.model,
+            &self.config.context,
+        )
+    }
+
+    /// Characters of earlier conversation the goal `goal` may carry: what the
+    /// orchestrator's window allows, never more than the configured ceiling.
+    pub fn history_budget_chars(&self, goal: &str) -> usize {
+        let goal_tokens =
+            u64::try_from(super::text::approx_tokens(goal.chars().count())).unwrap_or(u64::MAX);
+        let tokens = context::history_tokens(
+            &self.orchestrator_window(),
+            &self.config.context,
+            goal_tokens,
+        );
+        usize::try_from(tokens)
+            .unwrap_or(usize::MAX)
+            .saturating_mul(4)
+    }
+
+    /// Tokens of history that would go with the next goal.
+    pub fn context_tokens(&self) -> usize {
+        self.conversation
+            .context_tokens(self.history_budget_chars(""))
+    }
+
+    /// True when nothing can orchestrate yet, so the shell should look for
+    /// tools that could.
+    pub fn needs_setup(&self) -> bool {
+        self.orchestrator_problem().is_some()
+    }
+
     /// The reason the orchestrator cannot be used, if it cannot.
     fn orchestrator_problem(&self) -> Option<String> {
-        self.unavailable.get(&ProviderId::Anthropic).map(|reason| {
-            format!("The orchestrator cannot run: {reason}. Use /login to connect Anthropic.")
-        })
+        let provider = self.config.orchestrator.provider;
+        self.unavailable
+            .get(&provider)
+            .map(|reason| views::orchestrator_problem(provider, reason))
     }
 
     fn start_goal(&mut self, goal: String) -> Vec<Effect> {
@@ -557,7 +610,9 @@ impl App {
             self.push(Entry::error(problem));
             return Vec::new();
         }
-        let prompt = self.conversation.compose(text);
+        let prompt = self
+            .conversation
+            .compose(text, self.history_budget_chars(text));
         self.pending_goal = Some(label);
         self.busy = Some(Busy {
             label: "Starting...".to_owned(),
@@ -590,9 +645,9 @@ impl App {
         }
         match result {
             Ok(summary) => {
-                let before = self.conversation.context_tokens();
+                let before = self.context_tokens();
                 self.conversation.compact(summary);
-                let after = self.conversation.context_tokens();
+                let after = self.context_tokens();
                 self.push(Entry::system(format!(
                     "Compacted: about {before} tokens became about {after}."
                 )));
@@ -613,7 +668,10 @@ impl App {
             }
             Command::Config(action) => self.run_config(action),
             Command::Model(None) => self.say(views::roles(&self.config, &self.unavailable)),
-            Command::Model(Some(model)) => vec![Effect::SetOrchestratorModel(model)],
+            Command::Model(Some(change)) => vec![Effect::SetOrchestrator {
+                provider: change.provider,
+                model: change.model,
+            }],
             Command::Swap {
                 role,
                 provider,
@@ -640,7 +698,18 @@ impl App {
                 Vec::new()
             }
             Command::Compact => self.start_compact(),
-            Command::Context => self.say(views::context(&self.conversation, &self.usage)),
+            Command::Context => self.say(views::context(
+                &self.conversation,
+                &self.usage,
+                &views::Limits {
+                    orchestrator: format!(
+                        "{}/{}",
+                        self.config.orchestrator.provider, self.config.orchestrator.model
+                    ),
+                    window: self.orchestrator_window(),
+                    budget_chars: self.history_budget_chars(""),
+                },
+            )),
             Command::Cost => self.say(views::cost(&self.usage)),
             Command::Skills(SkillsAction::List) => vec![Effect::ListSkills],
             Command::Skills(SkillsAction::Run { name, args }) => {
@@ -656,6 +725,10 @@ impl App {
             }
             Command::Mods(ModsAction::List) => vec![Effect::ListMods],
             Command::Mods(ModsAction::Toggle(name)) => vec![Effect::ToggleMod(name)],
+            Command::Detect(action) => vec![Effect::Detect(match action {
+                DetectAction::Show => DetectMode::Show,
+                DetectAction::Apply => DetectMode::Apply,
+            })],
             Command::Mcp => self.say(views::mcp(&self.config)),
             Command::Quit => {
                 self.should_quit = true;

@@ -330,16 +330,58 @@ fn a_stored_key_never_leaves_the_file_world_readable() {
 }
 
 #[test]
-fn set_orchestrator_model_edits_in_place() {
+fn set_orchestrator_edits_in_place() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("config.toml");
     store::init(&path, false).unwrap();
 
-    store::set_orchestrator_model(&path, "claude-opus-5-6").unwrap();
-
+    store::set_orchestrator(&path, None, "claude-opus-5-6").unwrap();
     let loaded = store::load(&path, dir.path()).unwrap();
     assert_eq!(loaded.config.orchestrator.model, "claude-opus-5-6");
+    assert_eq!(loaded.config.orchestrator.provider, ProviderId::Anthropic);
+
+    store::set_orchestrator(&path, Some(ProviderId::ClaudeCode), "claude-opus-5-5").unwrap();
+    let loaded = store::load(&path, dir.path()).unwrap();
+    assert_eq!(loaded.config.orchestrator.provider, ProviderId::ClaudeCode);
     assert!(std::fs::read_to_string(&path).unwrap().starts_with('#'));
+}
+
+#[test]
+fn a_config_written_before_orchestrator_provider_existed_still_loads() {
+    let config = parse_config("[orchestrator]\nmodel = \"claude-opus-5-5\"\n", None).unwrap();
+    assert_eq!(config.orchestrator.provider, ProviderId::Anthropic);
+}
+
+#[test]
+fn claude_code_can_orchestrate_but_junie_cannot() {
+    let config = parse_config("[orchestrator]\nprovider = \"claude_code\"\n", None).unwrap();
+    assert_eq!(config.orchestrator.provider, ProviderId::ClaudeCode);
+
+    let err = parse_config("[orchestrator]\nprovider = \"junie\"\n", None).unwrap_err();
+    assert!(err.to_string().contains("cannot plan"), "{err}");
+}
+
+#[test]
+fn claude_code_worker_role_requires_the_same_opt_in_as_the_api() {
+    let text = r#"
+        [roles.coder]
+        provider = "claude_code"
+        model = "claude-sonnet-5-5"
+    "#;
+    let err = parse_config(text, None).unwrap_err();
+    assert!(err.to_string().contains("claude_code"), "{err}");
+    assert!(err.to_string().contains("allow_fallback"), "{err}");
+}
+
+#[test]
+fn a_disabled_orchestrator_provider_is_warned_about_by_name() {
+    let config = parse_config("[orchestrator]\nprovider = \"claude_code\"\n", None).unwrap();
+    assert!(
+        config
+            .warnings()
+            .iter()
+            .any(|w| w == "providers.claude_code is disabled; the orchestrator cannot run")
+    );
 }
 
 #[test]
@@ -468,5 +510,194 @@ fn set_mod_enabled_works_on_a_file_without_a_mods_section() {
         std::fs::read_to_string(&path)
             .unwrap()
             .starts_with("# mine")
+    );
+}
+
+#[test]
+fn a_config_without_a_context_section_gets_the_defaults() {
+    let config = parse_config("[orchestrator]\nmodel = \"claude-opus-5-5\"\n", None).unwrap();
+    assert_eq!(config.context, ContextConfig::default());
+    assert_eq!(config.context.max_history_tokens, 4_000);
+}
+
+#[test]
+fn context_settings_are_read_and_windows_are_per_model() {
+    let config = parse_config(
+        r#"
+        [context]
+        max_history_tokens = 9000
+        history_percent = 10
+        [context.windows]
+        "deepseek-chat" = 64000
+        "openai/gpt-4o" = 128000
+        "#,
+        None,
+    )
+    .unwrap();
+
+    assert_eq!(config.context.max_history_tokens, 9_000);
+    assert_eq!(config.context.history_percent, 10);
+    assert_eq!(config.context.windows["openai/gpt-4o"], 128_000);
+}
+
+#[test]
+fn nonsense_context_settings_are_all_reported() {
+    let err = parse_config(
+        r#"
+        [context]
+        history_percent = 0
+        max_history_tokens = 0
+        [context.windows]
+        "bad-model" = 0
+        "#,
+        None,
+    )
+    .unwrap_err()
+    .to_string();
+
+    assert!(err.contains("history_percent"), "{err}");
+    assert!(err.contains("max_history_tokens"), "{err}");
+    assert!(err.contains("bad-model"), "{err}");
+    assert!(
+        parse_config("[context]\nhistory_percent = 101\n", None)
+            .unwrap_err()
+            .to_string()
+            .contains("history_percent")
+    );
+    assert!(parse_config("[context]\ntypo = 1\n", None).is_err());
+}
+
+// --- failover ---------------------------------------------------------------
+
+#[test]
+fn failover_is_off_and_empty_by_default() {
+    let config = Config::default();
+    assert!(!config.failover.enabled);
+    assert!(config.failover.chains.is_empty());
+}
+
+#[test]
+fn a_failover_chain_to_other_providers_is_valid() {
+    let config = parse_config(
+        r#"
+        [failover]
+        enabled = true
+        [failover.chains]
+        coder = [
+          { provider = "openai", model = "gpt-4o" },
+          { provider = "junie", model = "default" },
+        ]
+        "#,
+        None,
+    )
+    .unwrap();
+
+    assert_eq!(config.failover.chains[&Role::Coder].len(), 2);
+    assert!(
+        config
+            .warnings()
+            .iter()
+            .any(|w| w.contains("`openai`, which is disabled"))
+    );
+}
+
+#[test]
+fn a_chain_that_returns_to_the_same_provider_is_refused() {
+    // coder is served by deepseek: that is "another account", not failover.
+    let err = parse_config(
+        r#"
+        [failover.chains]
+        coder = [{ provider = "deepseek", model = "deepseek-reasoner" }]
+        "#,
+        None,
+    )
+    .unwrap_err()
+    .to_string();
+
+    assert!(err.contains("already serves coder"), "{err}");
+    assert!(err.contains("different provider"), "{err}");
+}
+
+#[test]
+fn a_chain_cannot_list_a_provider_twice_or_use_an_empty_model() {
+    let err = parse_config(
+        r#"
+        [failover.chains]
+        coder = [
+          { provider = "openai", model = "gpt-4o" },
+          { provider = "openai", model = " " },
+        ]
+        "#,
+        None,
+    )
+    .unwrap_err()
+    .to_string();
+
+    assert!(err.contains("twice"), "{err}");
+    assert!(err.contains("model must not be empty"), "{err}");
+}
+
+#[test]
+fn a_chain_into_the_anthropic_quota_needs_the_same_opt_in() {
+    let text = r#"
+        [failover.chains]
+        coder = [{ provider = "claude_code", model = "default" }]
+    "#;
+    let err = parse_config(text, None).unwrap_err().to_string();
+    assert!(err.contains("allow_fallback"), "{err}");
+
+    let allowed = format!("[orchestrator]\nallow_fallback = true\n{text}");
+    assert!(parse_config(&allowed, None).is_ok());
+}
+
+#[test]
+fn enabling_failover_without_chains_is_warned_about() {
+    let config = parse_config("[failover]\nenabled = true\n", None).unwrap();
+    assert!(
+        config
+            .warnings()
+            .iter()
+            .any(|w| w.contains("no failover.chains"))
+    );
+}
+
+#[test]
+fn a_project_file_cannot_set_failover() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join(paths::PROJECT_FILE),
+        "[failover]\nenabled = true\n[failover.chains]\ncoder = [{ provider = \"openai\", model = \"gpt-4o\" }]\n",
+    )
+    .unwrap();
+
+    let err = store::load(&dir.path().join("missing.toml"), dir.path()).unwrap_err();
+
+    assert!(matches!(err, ConfigError::Parse { .. }), "{err}");
+}
+
+#[test]
+fn a_missing_key_is_only_warned_about_for_a_provider_that_is_used() {
+    let unused = parse_config("[orchestrator]\nprovider = \"claude_code\"\n", None).unwrap();
+    assert!(
+        !unused.warnings().iter().any(|w| w.contains("no API key")),
+        "{:?}",
+        unused.warnings()
+    );
+
+    let mut used = Config::default();
+    used.providers
+        .get_mut(&ProviderId::Deepseek)
+        .unwrap()
+        .enabled = true;
+    used.providers
+        .get_mut(&ProviderId::Deepseek)
+        .unwrap()
+        .api_key_env = Some("CWSH_TEST_SURELY_UNSET_VARIABLE".to_owned());
+    assert!(
+        used.warnings()
+            .iter()
+            .any(|w| w.contains("providers.deepseek") && w.contains("no API key")),
+        "{:?}",
+        used.warnings()
     );
 }

@@ -6,8 +6,6 @@
 
 use super::text::{approx_tokens, truncate};
 
-/// Most characters of history added to a goal (about 4k tokens).
-pub const CONTEXT_BUDGET_CHARS: usize = 16_000;
 /// An older answer is cut to this many characters when replayed.
 const MAX_ANSWER_CHARS: usize = 3_000;
 
@@ -72,8 +70,8 @@ impl Conversation {
     }
 
     /// The history that will actually be sent with the next goal: the summary,
-    /// plus as many recent turns as fit in [`CONTEXT_BUDGET_CHARS`].
-    pub fn context(&self) -> Option<String> {
+    /// plus as many recent turns as fit in `budget_chars`.
+    pub fn context(&self, budget_chars: usize) -> Option<String> {
         if self.is_empty() {
             return None;
         }
@@ -83,7 +81,7 @@ impl Conversation {
             text.push_str(&format!("Summary: {summary}\n"));
         }
 
-        let mut budget = CONTEXT_BUDGET_CHARS.saturating_sub(text.chars().count());
+        let mut budget = budget_chars.saturating_sub(text.chars().count());
         let mut recent = Vec::new();
         for turn in self.turns.iter().rev() {
             let block = format!(
@@ -106,17 +104,18 @@ impl Conversation {
     }
 
     /// Characters sent as context with the next goal.
-    pub fn context_chars(&self) -> usize {
-        self.context().map_or(0, |context| context.chars().count())
+    pub fn context_chars(&self, budget_chars: usize) -> usize {
+        self.context(budget_chars)
+            .map_or(0, |context| context.chars().count())
     }
 
-    pub fn context_tokens(&self) -> usize {
-        approx_tokens(self.context_chars())
+    pub fn context_tokens(&self, budget_chars: usize) -> usize {
+        approx_tokens(self.context_chars(budget_chars))
     }
 
     /// The prompt for the next goal: history, then the new request.
-    pub fn compose(&self, goal: &str) -> String {
-        match self.context() {
+    pub fn compose(&self, goal: &str, budget_chars: usize) -> String {
+        match self.context(budget_chars) {
             Some(context) => format!("{context}\n---\nCurrent request:\n{goal}"),
             None => goal.to_owned(),
         }
@@ -127,11 +126,14 @@ impl Conversation {
 mod tests {
     use super::*;
 
+    /// What the default config gives a big-window model (4k tokens).
+    const BUDGET: usize = 16_000;
+
     #[test]
     fn an_empty_conversation_adds_nothing() {
         let conversation = Conversation::default();
-        assert_eq!(conversation.compose("do it"), "do it");
-        assert_eq!(conversation.context_tokens(), 0);
+        assert_eq!(conversation.compose("do it", BUDGET), "do it");
+        assert_eq!(conversation.context_tokens(BUDGET), 0);
     }
 
     #[test]
@@ -139,7 +141,7 @@ mod tests {
         let mut conversation = Conversation::default();
         conversation.push("add a login page", "Done: login.html");
 
-        let prompt = conversation.compose("now add logout");
+        let prompt = conversation.compose("now add logout", BUDGET);
 
         let earlier = prompt.find("add a login page").unwrap();
         let current = prompt.find("now add logout").unwrap();
@@ -154,11 +156,27 @@ mod tests {
             conversation.push(format!("goal-{index}"), "x".repeat(2_000));
         }
 
-        let context = conversation.context().unwrap();
+        let context = conversation.context(BUDGET).unwrap();
 
-        assert!(context.chars().count() <= CONTEXT_BUDGET_CHARS);
+        assert!(context.chars().count() <= BUDGET);
         assert!(context.contains("goal-39"), "the newest turn is kept");
         assert!(!context.contains("goal-0\n"), "the oldest turn is dropped");
+    }
+
+    #[test]
+    fn a_smaller_budget_keeps_fewer_turns() {
+        let mut conversation = Conversation::default();
+        for index in 0..10 {
+            conversation.push(format!("goal-{index}"), "x".repeat(1_000));
+        }
+
+        let roomy = conversation.context(16_000).unwrap();
+        let tight = conversation.context(2_500).unwrap();
+
+        assert!(tight.chars().count() <= 2_500);
+        assert!(tight.chars().count() < roomy.chars().count());
+        assert!(tight.contains("goal-9"), "the newest turn is kept");
+        assert!(!tight.contains("goal-5\n"));
     }
 
     #[test]
@@ -166,7 +184,7 @@ mod tests {
         let mut conversation = Conversation::default();
         conversation.push("g", "y".repeat(10_000));
 
-        let context = conversation.context().unwrap();
+        let context = conversation.context(BUDGET).unwrap();
 
         assert!(context.chars().count() < 4_000);
         assert!(context.contains('…'));
@@ -182,7 +200,7 @@ mod tests {
         assert!(conversation.has_summary());
         assert!(
             conversation
-                .compose("next")
+                .compose("next", BUDGET)
                 .contains("We built a login page.")
         );
     }

@@ -9,7 +9,9 @@ pub mod store;
 pub use error::ConfigError;
 #[cfg(test)]
 pub use model::McpServerConfig;
-pub use model::{Config, ParseIdError, ProviderConfig, ProviderId, Role, RoleAssignment};
+pub use model::{
+    Config, ContextConfig, ParseIdError, ProviderConfig, ProviderId, Role, RoleAssignment,
+};
 pub use secret::Secret;
 
 #[cfg(test)]

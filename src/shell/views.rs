@@ -3,12 +3,13 @@
 use std::collections::BTreeMap;
 
 use super::app::{Entry, Snapshot};
-use super::conversation::{CONTEXT_BUDGET_CHARS, Conversation};
+use super::conversation::Conversation;
 use super::slash::COMMANDS;
 use super::text::approx_tokens;
 use crate::config::{Config, ProviderId, Role};
 use crate::orchestrator::{Report, TaskStatus};
 use crate::runtime::ProviderUsage;
+use crate::runtime::context::{Source, Window};
 
 pub fn help() -> String {
     let mut text = String::from(
@@ -33,20 +34,20 @@ pub fn roles(config: &Config, unavailable: &BTreeMap<ProviderId, String>) -> Str
     };
 
     let mut lines = vec![format!(
-        "{:<15} {:<10} {:<24} STATUS",
+        "{:<15} {:<12} {:<24} STATUS",
         "ROLE", "PROVIDER", "MODEL"
     )];
     lines.push(format!(
-        "{:<15} {:<10} {:<24} {}",
+        "{:<15} {:<12} {:<24} {}",
         "orchestrator",
-        ProviderId::Anthropic,
+        config.orchestrator.provider,
         config.orchestrator.model,
-        state(ProviderId::Anthropic)
+        state(config.orchestrator.provider)
     ));
     for role in Role::ALL {
         if let Some(assignment) = config.roles.get(&role) {
             lines.push(format!(
-                "{:<15} {:<10} {:<24} {}",
+                "{:<15} {:<12} {:<24} {}",
                 role,
                 assignment.provider,
                 assignment.model,
@@ -75,9 +76,37 @@ pub fn cost(usage: &BTreeMap<ProviderId, ProviderUsage>) -> String {
     lines.join("\n")
 }
 
-pub fn context(conversation: &Conversation, usage: &BTreeMap<ProviderId, ProviderUsage>) -> String {
-    let sent = conversation.context_tokens();
-    let cap = approx_tokens(CONTEXT_BUDGET_CHARS);
+/// What `/context` needs to know about the orchestrator's limits.
+pub struct Limits {
+    /// `provider/model`, for display.
+    pub orchestrator: String,
+    pub window: Window,
+    /// Most characters of history the next goal may carry.
+    pub budget_chars: usize,
+}
+
+fn describe_window(window: &Window) -> String {
+    let tokens = window.tokens;
+    match window.source {
+        Source::Configured => format!("{tokens} tokens, set in [context.windows]"),
+        Source::BuiltIn => format!(
+            "about {tokens} tokens (a conservative built-in figure; set [context.windows] \
+             to correct it)"
+        ),
+        Source::Unknown => format!(
+            "{tokens} tokens: nothing is known about this model, so a cautious default is \
+             used; set [context.windows] to the real figure"
+        ),
+    }
+}
+
+pub fn context(
+    conversation: &Conversation,
+    usage: &BTreeMap<ProviderId, ProviderUsage>,
+    limits: &Limits,
+) -> String {
+    let sent = conversation.context_tokens(limits.budget_chars);
+    let cap = approx_tokens(limits.budget_chars);
     let (tokens_in, tokens_out) = usage.values().fold((0, 0), |(i, o), used| {
         (i + used.input_tokens, o + used.output_tokens)
     });
@@ -92,11 +121,20 @@ pub fn context(conversation: &Conversation, usage: &BTreeMap<ProviderId, Provide
                 ""
             }
         ),
-        format!("Sent with the next goal: about {sent} tokens (cap about {cap})"),
+        format!(
+            "Window of {}: {}",
+            limits.orchestrator,
+            describe_window(&limits.window)
+        ),
+        format!("Sent with the next goal: about {sent} tokens (budget about {cap})"),
         format!("This session so far: {tokens_in} tokens in, {tokens_out} tokens out"),
     ];
-    if sent > cap / 2 {
-        lines.push("It is getting long: /compact summarizes it, /clear forgets it.".to_owned());
+    if sent * 100 >= cap * 80 && sent > 0 {
+        lines.push(
+            "History is close to its budget, so older turns are being dropped: /compact \
+             summarizes it, /clear forgets it."
+                .to_owned(),
+        );
     }
     lines.join("\n")
 }
@@ -120,7 +158,8 @@ pub fn config_summary(
         None => "Project config: none".to_owned(),
     });
     lines.push(format!(
-        "Orchestrator:   {} (anthropic fallback for roles: {})",
+        "Orchestrator:   {}/{} (Anthropic quota for roles: {})",
+        config.orchestrator.provider,
         config.orchestrator.model,
         if config.orchestrator.allow_fallback {
             "allowed"
@@ -215,14 +254,31 @@ pub fn report_entries(report: &Report) -> Vec<Entry> {
     entries
 }
 
+/// Why the orchestrator cannot run, and what to do about it. The reason
+/// already says "run /login" for a missing key, so that is not repeated.
+pub fn orchestrator_problem(provider: ProviderId, reason: &str) -> String {
+    let hint = if reason.contains("/login") {
+        String::new()
+    } else if provider.uses_api_key() {
+        format!(" Use /login to connect {provider}.")
+    } else {
+        format!(" Use /login to enable {provider}, or pick another with /model <provider> <model>.")
+    };
+    format!("The orchestrator cannot run: {reason}.{hint}")
+}
+
 pub fn banner(snapshot: &Snapshot, version: &str) -> Vec<Entry> {
     let mut entries = vec![Entry::system(format!(
         "cwsh {version}: {} orchestrates your subagents. Type a goal, or /help.",
         snapshot.config.orchestrator.model
     ))];
-    if let Some(reason) = snapshot.unavailable.get(&ProviderId::Anthropic) {
-        entries.push(Entry::error(format!(
-            "The orchestrator cannot run yet: {reason}. Use /login to connect Anthropic."
+    if let Some(reason) = snapshot
+        .unavailable
+        .get(&snapshot.config.orchestrator.provider)
+    {
+        entries.push(Entry::error(orchestrator_problem(
+            snapshot.config.orchestrator.provider,
+            reason,
         )));
     }
     let warnings = snapshot.config.warnings().len();

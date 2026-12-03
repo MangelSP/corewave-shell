@@ -1,4 +1,4 @@
-//! Non-interactive subcommands: `roles`, `swap` and `run`.
+//! Non-interactive subcommands: `roles`, `swap`, `detect` and `run`.
 
 use std::path::{Path, PathBuf};
 
@@ -6,6 +6,7 @@ use anyhow::{Context, Result, bail};
 use tokio::sync::mpsc;
 
 use crate::config::{ProviderId, Role, store};
+use crate::discovery::{self, Search};
 use crate::mods;
 use crate::orchestrator::{Event, Orchestrator, Report, TaskStatus};
 use crate::runtime::RuntimeManager;
@@ -21,18 +22,20 @@ pub async fn roles(global_path: &Path) -> Result<()> {
     let assignments = runtime.assignments().await;
     let unavailable = runtime.unavailable().await;
 
-    println!("{:<15} {:<10} {:<22} STATUS", "ROLE", "PROVIDER", "MODEL");
+    let orchestrator = runtime.orchestrator().await;
+
+    println!("{:<15} {:<12} {:<22} STATUS", "ROLE", "PROVIDER", "MODEL");
     println!(
-        "{:<15} {:<10} {:<22} {}",
+        "{:<15} {:<12} {:<22} {}",
         "orchestrator",
-        ProviderId::Anthropic,
-        runtime.orchestrator_model().await,
-        status(&unavailable, ProviderId::Anthropic)
+        orchestrator.provider,
+        orchestrator.model,
+        status(&unavailable, orchestrator.provider)
     );
     for role in Role::ALL {
         let assignment = &assignments[&role];
         println!(
-            "{:<15} {:<10} {:<22} {}",
+            "{:<15} {:<12} {:<22} {}",
             role,
             assignment.provider,
             assignment.model,
@@ -65,6 +68,32 @@ pub async fn swap(global_path: &Path, role: Role, provider: ProviderId, model: &
     if let Some(note) = outcome.note {
         eprintln!("note: {note}");
     }
+    Ok(())
+}
+
+/// Lists the AI tools found on this machine and, with `apply`, enables the
+/// ones `cwsh` can use.
+pub async fn detect(global_path: &Path, apply: bool) -> Result<()> {
+    let runtime = runtime(global_path)?;
+    let config = runtime.config().await;
+    let found = discovery::detect(&Search::from_env()).await;
+    println!("{}", discovery::table(&found, &config));
+    if found.is_empty() {
+        return Ok(());
+    }
+
+    let plan = discovery::plan(&found, &config, &runtime.unavailable().await);
+    println!();
+    if !apply {
+        println!("{}", discovery::describe(&plan, false));
+        if !plan.is_empty() {
+            println!("\nRun `cwsh detect --apply` to do it.");
+        }
+        return Ok(());
+    }
+    discovery::write(global_path, &plan, &config.orchestrator.model)
+        .context("could not save the configuration")?;
+    println!("{}", discovery::describe(&plan, true));
     Ok(())
 }
 
@@ -114,6 +143,16 @@ pub(crate) fn describe(event: &Event, model: &str) -> String {
         Event::TaskFinished { id, success } => {
             let state = if *success { "done" } else { "failed" };
             format!("[task {id}] {state}")
+        }
+        Event::FailedOver {
+            id,
+            role,
+            from,
+            to,
+            reason,
+        } => {
+            let reason: String = reason.chars().take(120).collect();
+            format!("[task {id}] {role}: {from} had trouble ({reason}); {to} took over")
         }
         Event::Validating => format!("[review] {model} is validating..."),
         Event::Revising { tasks } => format!("[review] sending {tasks} task(s) back"),

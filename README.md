@@ -5,15 +5,16 @@ manages local resources and protects your subscription quotas.
 
 The binary is called **`cwsh`**.
 
-> **Status: early development (Phase 4 of 4 done).** Configuration, providers,
-> role hot-swapping, the Claude Opus orchestrator, the interactive shell
-> (`/login`, slash commands, embedded config editor) and the skills and mods
-> loaders work today. Not built yet: an MCP client (see `/mcp`) and anything
-> beyond the roadmap below.
+> **Status: early development (Phases 1-4 done, Phase 5 in progress).**
+> Configuration, providers, role hot-swapping, the Claude Opus orchestrator,
+> the interactive shell (`/login`, slash commands, embedded config editor) and
+> the skills and mods loaders work today, and the orchestrator can run on your
+> existing Claude Code login instead of an API key. Not built yet: an MCP
+> client (see `/mcp`) and the rest of the roadmap below.
 
 ## Core idea
 
-**Claude Opus is always the principal orchestrator.** It plans, splits the work,
+**Claude Opus is the principal orchestrator by default.** It plans, splits the work,
 validates results and delegates the heavy lifting to interchangeable subagents
 that you can swap at runtime, without restarting the shell:
 
@@ -25,8 +26,54 @@ that you can swap at runtime, without restarting the shell:
 | `qa_tester`      | OpenAI / `gpt-4o`              |
 | `local_bg`       | Ollama / `qwen2.5-coder`       |
 
-Anthropic models are reserved for the orchestrator. They can also serve worker
-roles only if you opt in with `orchestrator.allow_fallback = true`.
+Anthropic models (the API or Claude Code) are reserved for the orchestrator.
+They can also serve worker roles only if you opt in with
+`orchestrator.allow_fallback = true`.
+
+### No API key? Use the Claude login you already have
+
+Run `cwsh detect` (or `/detect` in the shell, which also hints at it on start
+when the orchestrator cannot run). It looks on `PATH` for `claude`, `junie`,
+`agy` (Antigravity), `gemini`, `codex` and `ollama`, asks each for its version
+and, for Claude Code, whether it is signed in. It never reads their credential
+files and never enables anything by itself: `cwsh detect --apply` (or
+`/detect apply`) enables the ones `cwsh` has an adapter for, and moves the
+orchestrator to Claude Code only if the current one cannot run. It does not
+reassign roles; it prints the `/swap` commands it suggests.
+
+Supported today: Claude Code (`claude_code`), Junie (`junie`), Antigravity
+(`antigravity`) and Ollama. Gemini CLI and OpenAI Codex are listed but have no
+adapter: Gemini CLI answered an authentication error on the machine this was
+tested on (Google no longer supports that client for individual accounts and
+points to Antigravity), and Codex could not be checked against a successful
+answer there. Both are easy to add once they can be verified.
+
+**Antigravity** (`agy`) runs headless in plan mode (it answers without editing
+files) with its own sign-in. Two caveats: every call carries a large fixed
+context of its own (about 40k tokens for a one-word answer, visible in
+`/cost`), and the prompt travels as a command-line argument, so a prompt over
+about 100 KB is refused with a clear error.
+
+If `claude` (Claude Code) is installed and signed in, point the orchestrator at
+it. `cwsh` starts the official binary headless; it never reads Claude Code's
+credential files and does not pass `ANTHROPIC_*` variables.
+
+```toml
+[orchestrator]
+provider = "claude_code"
+model = "claude-opus-5-5"
+
+[providers.claude_code]
+enabled = true
+```
+
+or, inside the shell, enable it with `/config edit` and run
+`/model claude_code claude-opus-5-5`. Calls are text-only (no tools, settings
+files, MCP servers or saved session), so your global `CLAUDE.md` and hooks stay
+out of planning calls and nothing is added to your Claude Code history. They
+spend your Claude subscription, so keep `allow_fallback` off unless you want
+Claude Code to serve worker roles too. The orchestrator can also be OpenAI,
+Gemini or DeepSeek; Junie cannot (it edits files, it does not plan).
 
 ## Install
 
@@ -42,6 +89,8 @@ cargo install --path .
 ## Quick start
 
 ```bash
+cwsh detect          # find the AI tools already installed here (claude, junie, ...)
+cwsh detect --apply  # enable the ones cwsh can use, with no API key needed
 cwsh config init     # write ~/.config/corewave-shell/config.toml
 cwsh config check    # validate it and show warnings
 cwsh config show     # print the effective config (API keys masked)
@@ -87,6 +136,7 @@ CLI subcommands available now:
 | `cwsh config init`      | Create the default config (`--force` to overwrite) |
 | `cwsh config check`     | Validate and report warnings                  |
 | `cwsh config show`      | Print the effective config, keys masked       |
+| `cwsh detect [--apply]` | List the AI tools installed here; `--apply` enables them and saves it |
 | `cwsh roles`            | Show provider, model and readiness per role   |
 | `cwsh swap <role> <provider> <model>` | Hot-swap a role and save it (comments in `config.toml` are kept) |
 | `cwsh run <goal>`       | Plan with Opus, run the tasks, validate       |
@@ -114,7 +164,8 @@ when its provider cannot run). Start with `/login` if nothing is connected yet.
 | `/login`                                    | Connect a provider: paste a key, or name the env var that holds it |
 | `/config`, `/config show`, `/config path`   | Where the config lives and its warnings / the config with keys masked |
 | `/config edit`                              | Edit `config.toml` in an embedded editor                 |
-| `/model`, `/model <name>`                   | Show every role's model / change the orchestrator's      |
+| `/detect`, `/detect apply`                  | Find the AI tools installed here / enable the ones cwsh can use |
+| `/model`, `/model [provider] <name>`        | Show every role's model / change the orchestrator's (and its provider) |
 | `/swap <role> <provider> <model>`           | Hot-swap a role's subagent and save it                   |
 | `/clear`, `/compact`                        | Forget the conversation / have Opus summarize it         |
 | `/context`, `/cost`                         | Conversation sent along with each goal / calls and tokens per provider |
@@ -130,8 +181,20 @@ Things worth knowing:
   are kept). Prefer "read it from an environment variable" when you can: then
   nothing secret is stored.
 - **Conversation memory.** Every goal runs on its own; the shell sends the
-  earlier goals and answers along as context, capped at about 4,000 tokens.
-  `/context` shows how much, `/compact` has Opus condense it, `/clear` drops it.
+  earlier goals and answers along as context. `/context` shows how much,
+  `/compact` has Opus condense it, `/clear` drops it.
+- **Context budget per model.** What a prompt carries depends on the window of
+  the model that reads it. The history sent with a goal is at most
+  `context.max_history_tokens` (4,000 by default, so a long session does not
+  cost more and more), and a model with a small window gets less: whatever fits
+  after the reply reserve and the system prompt, and never more than
+  `context.history_percent` of the window. The results forwarded between tasks
+  are sized the same way for whoever reads them (a local Ollama model gets short
+  ones). A window can only lower these numbers, never raise them. The built-in
+  windows are conservative lower bounds, not a catalog: `/context` says whether
+  the figure is yours, built in, or unknown (a cautious 32,000 is used then);
+  correct it under `[context.windows]`. Token counts are estimates (about four
+  characters each).
 - **`/config edit`.** `Ctrl+S` validates the whole file first. Invalid text is
   never written: the error is shown and the cursor jumps to the problem.
   `Ctrl+U` / `Ctrl+R` undo and redo. If your config is already broken when you
@@ -190,6 +253,41 @@ Safety:
 3. **Validate.** Opus reviews the results. It may send work back **once**
    (each round spends quota); then the final answer is printed.
 
+### Failover between providers
+
+Off by default. When the provider serving a role has trouble of its own (HTTP
+429 or 5xx, a network error, a timeout), `cwsh` can hand the task to the next
+provider you listed for that role:
+
+```toml
+[failover]
+enabled = true
+
+[failover.chains]
+coder = [
+  { provider = "openai", model = "gpt-4o" },
+  { provider = "junie", model = "default" },
+]
+```
+
+Rules, on purpose:
+
+- It only moves to a **different provider** you list yourself. A chain that
+  names the provider already serving the role is rejected: retrying the same
+  provider with another account to get around its limits is not what this is for.
+- Only trouble with the provider itself counts. A bad key, a bad request or an
+  answer that could not be used is reported as it is, not hidden behind a
+  backup.
+- Each provider is tried once per call; a backup that cannot run (disabled, no
+  key) is skipped. If every provider fails, the error names all of them.
+- A switch is announced (`[task t1] coder: deepseek had trouble (...); openai
+  took over`) and `/cost` counts the failure and the success.
+- It lives in your global config only: a project's `.corewave.toml` cannot set
+  it, so a repository you cloned cannot route your prompts to another vendor.
+- Chains into Anthropic or Claude Code need `orchestrator.allow_fallback`, like
+  any worker role.
+- The orchestrator itself has no failover yet.
+
 Safety rails:
 
 - Subagent output reaches Opus wrapped in `<result>` tags and flagged as
@@ -209,11 +307,13 @@ src/
   commands.rs       `roles`, `swap` and `run`
   config/           typed schema, validation, secrets, paths, file store
   providers/        anthropic, openai_compat (DeepSeek, OpenAI, Gemini,
-                    Ollama), junie_cli
+                    Ollama), junie_cli, claude_code and antigravity
+                    (subprocesses, sharing cli_agent)
   runtime/          RuntimeManager: hot-swap, semaphores, workspace locks
   orchestrator/     Claude Opus planning, delegation and validation
   shell/            ratatui TUI: app state (no I/O), ui, runner, slash
                     commands, /login wizard, config editor
+  discovery.rs      finds the AI tools installed on this machine (`detect`)
   extension.rs      shared reader for skills and mods (frontmatter, limits)
   skills/, mods/    `/skills` prompt templates, `/mods` standing instructions
 ```
