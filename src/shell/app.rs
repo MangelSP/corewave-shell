@@ -19,10 +19,12 @@ use super::login::{self, LoginWizard, Submission};
 use super::picker::{self, ModelPicker, Target};
 use super::slash::{
     self, AttachTarget, AttachmentsAction, Command, CommandInfo, ConfigAction, DetectAction,
-    ModsAction, PermissionsAction, SkillsAction,
+    ModsAction, PermissionsAction, SkillsAction, ThemeAction,
 };
+use super::theme::{self, Theme};
 use super::views;
 use crate::commands::describe;
+use crate::config::store::UiUpdate;
 use crate::config::{Config, ProviderId, Role};
 use crate::media::AttachmentSummary;
 use crate::orchestrator::{self, Report};
@@ -179,6 +181,7 @@ pub enum Effect {
     Attach(AttachTarget),
     Attachments(AttachmentsAction),
     MediaSetup,
+    SetUi(UiUpdate),
 }
 
 /// How much of the findings `Effect::Detect` reports, and whether it acts.
@@ -262,10 +265,12 @@ impl App {
         app.transcript.push(Entry::error(
             "Your config could not be loaded, so the editor is open. Fix it and press Ctrl+S.",
         ));
+        let dim = Theme::resolve(&app.config.ui.theme).dim;
         app.mode = Mode::Editor(Box::new(ConfigEditor::open(
             app.ctx.global_path.clone(),
             text,
             Some(problem),
+            dim,
         )));
         app
     }
@@ -312,10 +317,12 @@ impl App {
             Msg::EditorLoaded(result) => {
                 match result {
                     Ok(text) => {
+                        let dim = Theme::resolve(&self.config.ui.theme).dim;
                         self.mode = Mode::Editor(Box::new(ConfigEditor::open(
                             self.ctx.global_path.clone(),
                             &text,
                             None,
+                            dim,
                         )));
                     }
                     Err(error) => self.push(Entry::error(error)),
@@ -1000,6 +1007,37 @@ impl App {
             Command::Attach(target) => vec![Effect::Attach(target)],
             Command::Attachments(action) => vec![Effect::Attachments(action)],
             Command::MediaSetup => vec![Effect::MediaSetup],
+            Command::Theme(action) => match action {
+                ThemeAction::List => self.say(theme::describe(&self.config.ui)),
+                ThemeAction::SetPreset(name) => {
+                    self.config.ui.theme = name.clone();
+                    vec![Effect::SetUi(UiUpdate {
+                        theme: Some(name),
+                        ..Default::default()
+                    })]
+                }
+                ThemeAction::SetSurface(surface) => {
+                    self.config.ui.surface = surface;
+                    vec![Effect::SetUi(UiUpdate {
+                        surface: Some(surface),
+                        ..Default::default()
+                    })]
+                }
+                ThemeAction::SetCardStyle(card_style) => {
+                    self.config.ui.card_style = card_style;
+                    vec![Effect::SetUi(UiUpdate {
+                        card_style: Some(card_style),
+                        ..Default::default()
+                    })]
+                }
+                ThemeAction::SetDensity(density) => {
+                    self.config.ui.density = density;
+                    vec![Effect::SetUi(UiUpdate {
+                        density: Some(density),
+                        ..Default::default()
+                    })]
+                }
+            },
             Command::Quit => {
                 self.should_quit = true;
                 Vec::new()

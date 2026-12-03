@@ -90,6 +90,15 @@ base_url = "https://api.typesafe.ai"
 model = "jev-latest"
 timeout_secs = 15
 
+# --- Visual Appearance -------------------------------------------------------
+# Color preset, surface background, card borders, and transcript spacing.
+# Change live inside the shell with `/theme`.
+[ui]
+theme = "corewave-dark"
+surface = "transparent"
+card_style = "rounded"
+density = "comfortable"
+
 # --- Providers ---------------------------------------------------------------
 
 [providers.anthropic]

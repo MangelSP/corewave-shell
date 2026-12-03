@@ -226,6 +226,17 @@ impl Runner {
                     send(&sender, Msg::Info(report.format_report()));
                 });
             }
+            Effect::SetUi(change) => {
+                tokio::spawn(async move {
+                    match runtime.set_ui(change).await {
+                        Ok(()) => {
+                            send(&sender, Msg::Info("Theme settings updated (saved).".into()))
+                        }
+                        Err(error) => send(&sender, Msg::Failure(error.to_string())),
+                    }
+                    send_snapshot(&runtime, &sender).await;
+                });
+            }
         }
     }
 }

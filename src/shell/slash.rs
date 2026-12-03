@@ -2,7 +2,10 @@
 
 use thiserror::Error;
 
-use crate::config::{ParseIdError, ProviderId, Role};
+use crate::config::{
+    BUILTIN_THEMES, CardStyle, ParseIdError, ProviderId, Role, SurfaceMode, UiDensity,
+    is_builtin_theme,
+};
 use crate::policy::{InteractionMode, PermissionMode};
 
 /// One line of `/help` and one entry of the completion popup.
@@ -106,6 +109,11 @@ pub const COMMANDS: &[CommandInfo] = &[
         "/media [setup]",
         "Inspect local OCR/video tools (no automatic installation)",
     ),
+    info(
+        "theme",
+        "/theme [list | <preset> | surface <transparent|tinted> | style <rounded|float|plain> | density <comfortable|compact>]",
+        "Switch color theme, surface, card style or density",
+    ),
     info("quit", "/quit", "Leave cwsh"),
 ];
 
@@ -161,6 +169,15 @@ pub enum PermissionsAction {
     Reset,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ThemeAction {
+    List,
+    SetPreset(String),
+    SetSurface(SurfaceMode),
+    SetCardStyle(CardStyle),
+    SetDensity(UiDensity),
+}
+
 /// What `/model <name>` or `/model <provider> <name>` asks for.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ModelChange {
@@ -196,6 +213,7 @@ pub enum Command {
     Attach(AttachTarget),
     Attachments(AttachmentsAction),
     MediaSetup,
+    Theme(ThemeAction),
     Cancel,
     Quit,
 }
@@ -297,6 +315,7 @@ pub fn parse(line: &str) -> Result<Command, ParseError> {
             [] | ["setup"] => Ok(Command::MediaSetup),
             _ => Err(ParseError::Usage(usage_of("media"))),
         },
+        "theme" => parse_theme(&args),
         "quit" | "exit" => no_args(Command::Quit, "quit"),
         "config" => match args.as_slice() {
             [] => Ok(Command::Config(ConfigAction::Summary)),
@@ -335,6 +354,36 @@ pub fn parse(line: &str) -> Result<Command, ParseError> {
             _ => Err(ParseError::Usage(usage_of("swap"))),
         },
         other => Err(ParseError::Unknown(other.to_owned())),
+    }
+}
+
+fn parse_theme(args: &[&str]) -> Result<Command, ParseError> {
+    match args {
+        [] | ["list"] => Ok(Command::Theme(ThemeAction::List)),
+        ["surface", val] => val
+            .parse::<SurfaceMode>()
+            .map(|s| Command::Theme(ThemeAction::SetSurface(s)))
+            .map_err(|e: ParseIdError| ParseError::Invalid(e.to_string())),
+        ["style", val] => val
+            .parse::<CardStyle>()
+            .map(|c| Command::Theme(ThemeAction::SetCardStyle(c)))
+            .map_err(|e: ParseIdError| ParseError::Invalid(e.to_string())),
+        ["density", val] => val
+            .parse::<UiDensity>()
+            .map(|d| Command::Theme(ThemeAction::SetDensity(d)))
+            .map_err(|e: ParseIdError| ParseError::Invalid(e.to_string())),
+        [preset] => {
+            let lower = preset.to_ascii_lowercase();
+            if is_builtin_theme(&lower) {
+                Ok(Command::Theme(ThemeAction::SetPreset(lower)))
+            } else {
+                Err(ParseError::Invalid(format!(
+                    "unknown theme `{preset}` (expected one of: {})",
+                    BUILTIN_THEMES.join(", ")
+                )))
+            }
+        }
+        _ => Err(ParseError::Usage(usage_of("theme"))),
     }
 }
 
@@ -596,5 +645,36 @@ mod tests {
         assert!(completions("build a thing").is_empty());
         assert!(completions("/swap co").is_empty());
         assert!(completions("/zzz").is_empty());
+    }
+
+    #[test]
+    fn parses_theme_commands_and_rejects_invalid_ones() {
+        assert_eq!(parse("/theme"), Ok(Command::Theme(ThemeAction::List)));
+        assert_eq!(parse("/theme list"), Ok(Command::Theme(ThemeAction::List)));
+        assert_eq!(
+            parse("/theme GENTLE-NEON"),
+            Ok(Command::Theme(ThemeAction::SetPreset("gentle-neon".into())))
+        );
+        assert_eq!(
+            parse("/theme surface tinted"),
+            Ok(Command::Theme(ThemeAction::SetSurface(SurfaceMode::Tinted)))
+        );
+        assert_eq!(
+            parse("/theme style float"),
+            Ok(Command::Theme(ThemeAction::SetCardStyle(CardStyle::Float)))
+        );
+        assert_eq!(
+            parse("/theme density compact"),
+            Ok(Command::Theme(ThemeAction::SetDensity(UiDensity::Compact)))
+        );
+        assert!(matches!(
+            parse("/theme nonexistent"),
+            Err(ParseError::Invalid(_))
+        ));
+        assert!(matches!(
+            parse("/theme surface glass"),
+            Err(ParseError::Invalid(_))
+        ));
+        assert!(matches!(parse("/theme a b c"), Err(ParseError::Usage(_))));
     }
 }

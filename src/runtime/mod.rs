@@ -29,7 +29,7 @@ use std::sync::Arc;
 use thiserror::Error;
 use tokio::sync::{RwLock, Semaphore};
 
-use crate::config::store::{self, Loaded};
+use crate::config::store::{self, Loaded, UiUpdate};
 use crate::config::{Config, ConfigError, ProviderId, Role, RoleAssignment};
 use crate::providers::{self, Completion, CompletionRequest, Provider, ProviderError};
 
@@ -408,6 +408,31 @@ impl RuntimeManager {
             .expect("the config writer panicked")?;
 
         state.config.mods.enabled.insert(name.to_owned(), enabled);
+        Ok(())
+    }
+
+    /// Updates `[ui]` settings in `config.toml` and applies them in memory.
+    pub async fn set_ui(&self, change: UiUpdate) -> Result<(), RuntimeError> {
+        let mut state = self.inner.state.write().await;
+
+        let path = self.inner.config_path.clone();
+        let saved = change.clone();
+        tokio::task::spawn_blocking(move || store::set_ui(&path, &saved))
+            .await
+            .expect("the config writer panicked")?;
+
+        if let Some(theme) = change.theme {
+            state.config.ui.theme = theme;
+        }
+        if let Some(surface) = change.surface {
+            state.config.ui.surface = surface;
+        }
+        if let Some(card_style) = change.card_style {
+            state.config.ui.card_style = card_style;
+        }
+        if let Some(density) = change.density {
+            state.config.ui.density = density;
+        }
         Ok(())
     }
 

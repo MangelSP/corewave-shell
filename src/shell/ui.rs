@@ -3,7 +3,7 @@
 
 use ratatui::Frame;
 use ratatui::layout::{Alignment, Constraint, Layout, Rect};
-use ratatui::style::{Color, Modifier, Style};
+use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Clear, Paragraph};
 use unicode_width::UnicodeWidthStr;
@@ -14,15 +14,24 @@ use super::login::{LoginWizard, Method, Step};
 use super::picker::{self, ModelPicker, ModelRow};
 use super::slash::CommandInfo;
 use super::text::{approx_tokens, truncate, wrap};
-use crate::config::Role;
+use super::theme::Theme;
+use crate::config::{CardStyle, Role, SurfaceMode, UiConfig, UiDensity};
 
 const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 const MAX_INPUT_LINES: u16 = 6;
 const MAX_POPUP_ROWS: usize = 8;
 
-const DIM: Style = Style::new().fg(Color::DarkGray);
-
 pub fn draw(frame: &mut Frame, app: &mut App) {
+    let theme = Theme::resolve(&app.config.ui.theme);
+    let ui_cfg = app.config.ui.clone();
+
+    if ui_cfg.surface == SurfaceMode::Tinted {
+        frame.render_widget(
+            Block::new().style(theme.base_style(ui_cfg.surface)),
+            frame.area(),
+        );
+    }
+
     let [header, body, status] = Layout::vertical([
         Constraint::Length(2),
         Constraint::Min(3),
@@ -30,27 +39,27 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     ])
     .areas(frame.area());
 
-    draw_header(frame, app, header);
+    draw_header(frame, app, header, &theme);
     match &app.mode {
-        Mode::Chat => draw_chat(frame, app, body),
-        Mode::Login(wizard) => draw_login(frame, wizard, body),
-        Mode::ModelPicker(picker) => draw_picker(frame, picker, body),
-        Mode::Editor(editor) => draw_editor(frame, editor, body),
+        Mode::Chat => draw_chat(frame, app, body, &theme, &ui_cfg),
+        Mode::Login(wizard) => draw_login(frame, wizard, body, &theme, &ui_cfg),
+        Mode::ModelPicker(picker) => draw_picker(frame, picker, body, &theme, &ui_cfg),
+        Mode::Editor(editor) => draw_editor(frame, editor, body, &theme, &ui_cfg),
     }
-    draw_status(frame, app, status);
+    draw_status(frame, app, status, &theme);
 }
 
-fn draw_header(frame: &mut Frame, app: &App, area: Rect) {
+fn draw_header(frame: &mut Frame, app: &App, area: Rect, theme: &Theme) {
     let location = shorten_home(&app.ctx.cwd);
     let title = Line::from(vec![
         Span::styled(
             format!(" cwsh {} ", app.ctx.version),
-            Style::new().fg(Color::Black).bg(Color::Cyan).bold(),
+            Style::new().fg(theme.accent_fg).bg(theme.accent).bold(),
         ),
-        Span::styled(format!(" {location}"), DIM),
+        Span::styled(format!(" {location}"), theme.dim_style()),
     ]);
 
-    // One chip per role, green when its provider works, red when it does not.
+    // One chip per role, ok when its provider works, err when it does not.
     let mut chips = vec![Span::raw(" ")];
     let mut used = 1;
     let orchestrator = (
@@ -73,9 +82,9 @@ fn draw_header(frame: &mut Frame, app: &App, area: Rect) {
     });
     for (name, provider, _model) in std::iter::once(orchestrator).chain(roles) {
         let color = if app.unavailable.contains_key(&provider) {
-            Color::Red
+            theme.err
         } else {
-            Color::Green
+            theme.ok
         };
         let chip = format!("{name} {provider}");
         let width = chip.width() + 3;
@@ -84,7 +93,7 @@ fn draw_header(frame: &mut Frame, app: &App, area: Rect) {
         }
         used += width;
         chips.push(Span::styled("● ", Style::new().fg(color)));
-        chips.push(Span::raw(chip));
+        chips.push(Span::styled(chip, Style::new().fg(theme.text)));
         chips.push(Span::raw("  "));
     }
 
@@ -112,35 +121,50 @@ fn shorten_home(path: &std::path::Path) -> String {
 
 // --- chat ---------------------------------------------------------------
 
-fn draw_chat(frame: &mut Frame, app: &mut App, body: Rect) {
+fn draw_chat(frame: &mut Frame, app: &mut App, body: Rect, theme: &Theme, ui_cfg: &UiConfig) {
     let input_lines = u16::try_from(app.input.lines().len())
         .unwrap_or(MAX_INPUT_LINES)
         .clamp(1, MAX_INPUT_LINES);
-    let [transcript, input] =
-        Layout::vertical([Constraint::Min(1), Constraint::Length(input_lines + 2)]).areas(body);
+    let border_rows: u16 = if ui_cfg.card_style == CardStyle::Float {
+        0
+    } else {
+        2
+    };
+    let [transcript, input] = Layout::vertical([
+        Constraint::Min(1),
+        Constraint::Length(input_lines + border_rows),
+    ])
+    .areas(body);
 
-    draw_transcript(frame, app, transcript);
+    draw_transcript(frame, app, transcript, theme, ui_cfg.density);
 
     let busy = app.is_busy();
-    let block = Block::bordered()
-        .border_style(Style::new().fg(if busy { Color::DarkGray } else { Color::Cyan }))
-        .title(Span::styled(
+    let mut block = theme.input_block(ui_cfg.card_style, ui_cfg.surface, !busy);
+    if ui_cfg.card_style != CardStyle::Float {
+        block = block.title(Span::styled(
             if busy { " next goal " } else { " goal " },
-            DIM,
+            theme.dim_style(),
         ));
+    }
     let inner = block.inner(input);
     frame.render_widget(block, input);
     frame.render_widget(&app.input, inner);
 
     let popup = app.completions();
     if !popup.is_empty() {
-        draw_popup(frame, &popup, app.completion, input);
+        draw_popup(frame, &popup, app.completion, input, theme, ui_cfg);
     }
 }
 
-fn draw_transcript(frame: &mut Frame, app: &mut App, area: Rect) {
+fn draw_transcript(
+    frame: &mut Frame,
+    app: &mut App,
+    area: Rect,
+    theme: &Theme,
+    density: UiDensity,
+) {
     let width = usize::from(area.width).saturating_sub(1).max(8);
-    let lines = transcript_lines(&app.transcript, width);
+    let lines = transcript_lines(&app.transcript, width, theme, density);
 
     let height = usize::from(area.height);
     let hidden = lines.len().saturating_sub(height);
@@ -152,24 +176,32 @@ fn draw_transcript(frame: &mut Frame, app: &mut App, area: Rect) {
 }
 
 /// Wraps every entry to `width` and marks who said it.
-fn transcript_lines(entries: &[Entry], width: usize) -> Vec<Line<'static>> {
+fn transcript_lines(
+    entries: &[Entry],
+    width: usize,
+    theme: &Theme,
+    density: UiDensity,
+) -> Vec<Line<'static>> {
     let mut lines = Vec::new();
     for entry in entries {
         let (first, rest, style) = match entry.kind {
-            Kind::User => ("❯ ", "  ", Style::new().fg(Color::Cyan).bold()),
-            Kind::Assistant => ("◆ ", "  ", Style::new().fg(Color::Magenta).bold()),
-            Kind::System => ("· ", "  ", DIM),
-            Kind::Error => ("✗ ", "  ", Style::new().fg(Color::Red)),
-            Kind::Progress => ("  ↳ ", "    ", DIM),
+            Kind::User => ("❯ ", "  ", Style::new().fg(theme.user_badge).bold()),
+            Kind::Assistant => ("◆ ", "  ", Style::new().fg(theme.assistant_badge).bold()),
+            Kind::System => ("· ", "  ", theme.dim_style()),
+            Kind::Error => ("✗ ", "  ", Style::new().fg(theme.err)),
+            Kind::Progress => ("  ↳ ", "    ", theme.dim_style()),
         };
-        if !lines.is_empty() && matches!(entry.kind, Kind::User | Kind::Assistant) {
+        if density == UiDensity::Comfortable
+            && !lines.is_empty()
+            && matches!(entry.kind, Kind::User | Kind::Assistant)
+        {
             lines.push(Line::default());
         }
 
         let body_style = match entry.kind {
-            Kind::Progress | Kind::System => DIM,
-            Kind::Error => Style::new().fg(Color::Red),
-            _ => Style::default(),
+            Kind::Progress | Kind::System => theme.dim_style(),
+            Kind::Error => Style::new().fg(theme.err),
+            _ => Style::new().fg(theme.text),
         };
         let available = width.saturating_sub(first.width()).max(4);
         for (index, text) in wrap(&entry.text, available).into_iter().enumerate() {
@@ -183,7 +215,14 @@ fn transcript_lines(entries: &[Entry], width: usize) -> Vec<Line<'static>> {
     lines
 }
 
-fn draw_popup(frame: &mut Frame, commands: &[&CommandInfo], selected: usize, input: Rect) {
+fn draw_popup(
+    frame: &mut Frame,
+    commands: &[&CommandInfo],
+    selected: usize,
+    input: Rect,
+    theme: &Theme,
+    ui_cfg: &UiConfig,
+) {
     let rows = commands.len().min(MAX_POPUP_ROWS);
     let height = u16::try_from(rows).unwrap_or(0) + 2;
     if input.y < height {
@@ -204,9 +243,9 @@ fn draw_popup(frame: &mut Frame, commands: &[&CommandInfo], selected: usize, inp
         .map(|(offset, command)| {
             let is_selected = start + offset == selected;
             let style = if is_selected {
-                Style::new().fg(Color::Black).bg(Color::Cyan)
+                Style::new().fg(theme.accent_fg).bg(theme.accent)
             } else {
-                Style::default()
+                theme.base_style(ui_cfg.surface)
             };
             Line::from(vec![
                 Span::styled(
@@ -219,7 +258,7 @@ fn draw_popup(frame: &mut Frame, commands: &[&CommandInfo], selected: usize, inp
         .collect();
 
     frame.render_widget(Clear, area);
-    let block = Block::bordered().border_style(DIM);
+    let block = theme.panel_block(ui_cfg.card_style, ui_cfg.surface, theme.border_muted);
     let inner = block.inner(area);
     frame.render_widget(block, area);
     frame.render_widget(Paragraph::new(lines), inner);
@@ -227,7 +266,13 @@ fn draw_popup(frame: &mut Frame, commands: &[&CommandInfo], selected: usize, inp
 
 // --- /login -------------------------------------------------------------
 
-fn draw_login(frame: &mut Frame, wizard: &LoginWizard, body: Rect) {
+fn draw_login(
+    frame: &mut Frame,
+    wizard: &LoginWizard,
+    body: Rect,
+    theme: &Theme,
+    ui_cfg: &UiConfig,
+) {
     let height = match wizard.step() {
         Step::Provider => 12,
         Step::Method => 9,
@@ -235,8 +280,8 @@ fn draw_login(frame: &mut Frame, wizard: &LoginWizard, body: Rect) {
     };
     let area = centered(body, 76, height);
     frame.render_widget(Clear, area);
-    let block = Block::bordered()
-        .border_style(Style::new().fg(Color::Cyan))
+    let block = theme
+        .panel_block(ui_cfg.card_style, ui_cfg.surface, theme.border)
         .title(" /login ");
     let inner = block.inner(area).inner(ratatui::layout::Margin::new(1, 0));
     frame.render_widget(block, area);
@@ -254,13 +299,13 @@ fn draw_login(frame: &mut Frame, wizard: &LoginWizard, body: Rect) {
                     "  "
                 };
                 let style = if index == wizard.selected() {
-                    Style::new().fg(Color::Cyan).bold()
+                    Style::new().fg(theme.accent).bold()
                 } else {
-                    Style::default()
+                    Style::new().fg(theme.text)
                 };
                 lines.push(Line::from(vec![
                     Span::styled(format!("{marker}{id:<10}"), style),
-                    Span::styled(state, DIM),
+                    Span::styled(state, theme.dim_style()),
                 ]));
             }
             frame.render_widget(Paragraph::new(lines), inner);
@@ -271,9 +316,9 @@ fn draw_login(frame: &mut Frame, wizard: &LoginWizard, body: Rect) {
                 Line::from(Span::styled(
                     format!("{}{text}", if chosen { "▸ " } else { "  " }),
                     if chosen {
-                        Style::new().fg(Color::Cyan).bold()
+                        Style::new().fg(theme.accent).bold()
                     } else {
-                        Style::default()
+                        Style::new().fg(theme.text)
                     },
                 ))
             };
@@ -305,18 +350,18 @@ fn draw_login(frame: &mut Frame, wizard: &LoginWizard, body: Rect) {
             frame.render_widget(
                 Paragraph::new(vec![
                     Line::from(Span::styled(prompt.title, Style::new().bold())),
-                    Line::from(Span::styled(prompt.hint, DIM)),
+                    Line::from(Span::styled(prompt.hint, theme.dim_style())),
                 ])
                 .wrap(ratatui::widgets::Wrap { trim: true }),
                 text,
             );
-            let block = Block::bordered().border_style(Style::new().fg(Color::Cyan));
+            let block = theme.panel_block(ui_cfg.card_style, ui_cfg.surface, theme.border);
             let field_inner = block.inner(field);
             frame.render_widget(block, field);
             frame.render_widget(wizard.input(), field_inner);
             if let Some(error) = wizard.error() {
                 frame.render_widget(
-                    Paragraph::new(Span::styled(error, Style::new().fg(Color::Red))),
+                    Paragraph::new(Span::styled(error, Style::new().fg(theme.err))),
                     message,
                 );
             }
@@ -324,23 +369,34 @@ fn draw_login(frame: &mut Frame, wizard: &LoginWizard, body: Rect) {
     }
 }
 
-/// A `width` x `height` rectangle in the middle of `area`, shrunk to fit.
 /// A line of a list: a marker, the text, and a dim note after it.
-fn list_row(selected: bool, text: String, note: String, enabled: bool) -> Line<'static> {
+fn list_row(
+    selected: bool,
+    text: String,
+    note: String,
+    enabled: bool,
+    theme: &Theme,
+) -> Line<'static> {
     let marker = if selected { "▸ " } else { "  " };
     let style = match (selected, enabled) {
-        (true, true) => Style::new().fg(Color::Cyan).bold(),
-        (true, false) => Style::new().fg(Color::Red),
-        (false, true) => Style::default(),
-        (false, false) => DIM,
+        (true, true) => Style::new().fg(theme.accent).bold(),
+        (true, false) => Style::new().fg(theme.err),
+        (false, true) => Style::new().fg(theme.text),
+        (false, false) => theme.dim_style(),
     };
     Line::from(vec![
         Span::styled(format!("{marker}{text}"), style),
-        Span::styled(note, DIM),
+        Span::styled(note, theme.dim_style()),
     ])
 }
 
-fn draw_picker(frame: &mut Frame, picker: &ModelPicker, body: Rect) {
+fn draw_picker(
+    frame: &mut Frame,
+    picker: &ModelPicker,
+    body: Rect,
+    theme: &Theme,
+    ui_cfg: &UiConfig,
+) {
     let mut lines: Vec<Line> = Vec::new();
     let title = match picker.step() {
         picker::Step::Target => {
@@ -352,6 +408,7 @@ fn draw_picker(frame: &mut Frame, picker: &ModelPicker, body: Rect) {
                     format!("{:<15}", target.label()),
                     format!("{}/{}", assignment.provider, assignment.model),
                     true,
+                    theme,
                 ));
             }
             " /model "
@@ -373,6 +430,7 @@ fn draw_picker(frame: &mut Frame, picker: &ModelPicker, body: Rect) {
                     format!("{:<13}", row.id),
                     note,
                     row.problem.is_none(),
+                    theme,
                 ));
             }
             " /model · provider "
@@ -392,7 +450,13 @@ fn draw_picker(frame: &mut Frame, picker: &ModelPicker, body: Rect) {
                     ),
                     ModelRow::Other => ("Type another name…".to_owned(), String::new()),
                 };
-                lines.push(list_row(index == picker.selected(), text, note, true));
+                lines.push(list_row(
+                    index == picker.selected(),
+                    text,
+                    note,
+                    true,
+                    theme,
+                ));
             }
             lines.push(Line::default());
             if picker.step() == picker::Step::Custom {
@@ -401,7 +465,7 @@ fn draw_picker(frame: &mut Frame, picker: &ModelPicker, body: Rect) {
             } else {
                 lines.push(Line::from(Span::styled(
                     "Names are suggestions: cwsh cannot check them against your account.",
-                    DIM,
+                    theme.dim_style(),
                 )));
             }
             " /model · model "
@@ -411,7 +475,7 @@ fn draw_picker(frame: &mut Frame, picker: &ModelPicker, body: Rect) {
         lines.push(Line::default());
         lines.push(Line::from(Span::styled(
             error.to_owned(),
-            Style::new().fg(Color::Red),
+            Style::new().fg(theme.err),
         )));
     }
 
@@ -420,8 +484,8 @@ fn draw_picker(frame: &mut Frame, picker: &ModelPicker, body: Rect) {
         .saturating_add(2);
     let area = centered(body, 76, height);
     frame.render_widget(Clear, area);
-    let block = Block::bordered()
-        .border_style(Style::new().fg(Color::Cyan))
+    let block = theme
+        .panel_block(ui_cfg.card_style, ui_cfg.surface, theme.border)
         .title(title);
     let inner = block.inner(area).inner(ratatui::layout::Margin::new(1, 0));
     frame.render_widget(block, area);
@@ -441,7 +505,13 @@ fn centered(area: Rect, width: u16, height: u16) -> Rect {
 
 // --- /config edit -------------------------------------------------------
 
-fn draw_editor(frame: &mut Frame, editor: &ConfigEditor, body: Rect) {
+fn draw_editor(
+    frame: &mut Frame,
+    editor: &ConfigEditor,
+    body: Rect,
+    theme: &Theme,
+    ui_cfg: &UiConfig,
+) {
     let error = editor.error().map(|message| {
         let wrapped = wrap(message, usize::from(body.width).saturating_sub(4));
         let shown: Vec<String> = wrapped.iter().take(7).cloned().collect();
@@ -455,8 +525,8 @@ fn draw_editor(frame: &mut Frame, editor: &ConfigEditor, body: Rect) {
         Layout::vertical([Constraint::Min(3), Constraint::Length(error_height)]).areas(body);
 
     let title = format!(" /config edit  {} ", shorten_home(editor.path()));
-    let block = Block::bordered()
-        .border_style(Style::new().fg(Color::Cyan))
+    let block = theme
+        .panel_block(ui_cfg.card_style, ui_cfg.surface, theme.border)
         .title(title);
     let inner = block.inner(editor_area);
     frame.render_widget(block, editor_area);
@@ -465,13 +535,13 @@ fn draw_editor(frame: &mut Frame, editor: &ConfigEditor, body: Rect) {
     if let Some((lines, cut)) = error {
         let mut text: Vec<Line> = lines
             .into_iter()
-            .map(|line| Line::from(Span::styled(line, Style::new().fg(Color::Red))))
+            .map(|line| Line::from(Span::styled(line, Style::new().fg(theme.err))))
             .collect();
         if cut {
-            text.push(Line::from(Span::styled("…", DIM)));
+            text.push(Line::from(Span::styled("…", theme.dim_style())));
         }
-        let block = Block::bordered()
-            .border_style(Style::new().fg(Color::Red))
+        let block = theme
+            .panel_block(ui_cfg.card_style, ui_cfg.surface, theme.err)
             .title(if editor.is_load_problem() {
                 " your config did not load: fix it, then press Ctrl+S "
             } else {
@@ -485,7 +555,7 @@ fn draw_editor(frame: &mut Frame, editor: &ConfigEditor, body: Rect) {
 
 // --- status line ----------------------------------------------------------
 
-fn draw_status(frame: &mut Frame, app: &App, area: Rect) {
+fn draw_status(frame: &mut Frame, app: &App, area: Rect, theme: &Theme) {
     let left = match &app.mode {
         Mode::Chat => match &app.busy {
             Some(busy) => Line::from(Span::styled(
@@ -495,15 +565,15 @@ fn draw_status(frame: &mut Frame, app: &App, area: Rect) {
                     truncate(&busy.label, usize::from(area.width).saturating_sub(30)),
                     busy.since.elapsed().as_secs()
                 ),
-                Style::new().fg(Color::Yellow),
+                Style::new().fg(theme.warn),
             )),
             None if app.scroll > 0 => Line::from(Span::styled(
                 format!(" scrolled up {} lines  PgDn or Esc to return", app.scroll),
-                Style::new().fg(Color::Yellow),
+                Style::new().fg(theme.warn),
             )),
             None => Line::from(Span::styled(
                 " Enter send  Ctrl+J new line  / commands  PgUp/PgDn scroll",
-                DIM,
+                theme.dim_style(),
             )),
         },
         Mode::Login(wizard) => Line::from(Span::styled(
@@ -511,27 +581,27 @@ fn draw_status(frame: &mut Frame, app: &App, area: Rect) {
                 Step::Value => " Enter save  Esc back  Ctrl+C cancel",
                 _ => " Up/Down choose  Enter select  Esc back  Ctrl+C cancel",
             },
-            DIM,
+            theme.dim_style(),
         )),
         Mode::ModelPicker(picker) => Line::from(Span::styled(
             match picker.step() {
                 picker::Step::Custom => " Enter confirm  Esc back  Ctrl+C cancel",
                 _ => " Up/Down choose  Enter select  Esc back  Ctrl+C cancel",
             },
-            DIM,
+            theme.dim_style(),
         )),
         Mode::Editor(editor) => {
             if editor.is_saving() {
-                Line::from(Span::styled(" Saving...", Style::new().fg(Color::Yellow)))
+                Line::from(Span::styled(" Saving...", Style::new().fg(theme.warn)))
             } else if let Some(notice) = editor.notice() {
                 Line::from(Span::styled(
                     format!(" {notice}"),
-                    Style::new().fg(Color::Yellow),
+                    Style::new().fg(theme.warn),
                 ))
             } else {
                 Line::from(Span::styled(
                     " Ctrl+S validate and save  Esc close  Ctrl+U undo  Ctrl+R redo",
-                    DIM,
+                    theme.dim_style(),
                 ))
             }
         }
@@ -555,7 +625,7 @@ fn draw_status(frame: &mut Frame, app: &App, area: Rect) {
             );
         }
         frame.render_widget(
-            Paragraph::new(Span::styled(right, DIM)).alignment(Alignment::Right),
+            Paragraph::new(Span::styled(right, theme.dim_style())).alignment(Alignment::Right),
             area,
         );
     }

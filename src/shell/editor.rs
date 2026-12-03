@@ -37,11 +37,11 @@ pub struct ConfigEditor {
 impl ConfigEditor {
     /// `error` is shown straight away (used when the file was already invalid
     /// at startup).
-    pub fn open(path: PathBuf, text: &str, error: Option<String>) -> Self {
+    pub fn open(path: PathBuf, text: &str, error: Option<String>, dim: Color) -> Self {
         let mut textarea = TextArea::new(text.lines().map(str::to_owned).collect());
         textarea.set_tab_length(2);
         textarea.set_cursor_line_style(Style::default());
-        textarea.set_line_number_style(Style::default().fg(Color::DarkGray));
+        textarea.set_line_number_style(Style::default().fg(dim));
         Self {
             path,
             textarea,
@@ -184,7 +184,12 @@ mod tests {
     const VALID: &str = "[orchestrator]\nmodel = \"claude-opus-5-5\"\n";
 
     fn editor(text: &str) -> ConfigEditor {
-        ConfigEditor::open(PathBuf::from("/tmp/config.toml"), text, None)
+        ConfigEditor::open(
+            PathBuf::from("/tmp/config.toml"),
+            text,
+            None,
+            Color::DarkGray,
+        )
     }
 
     #[test]
@@ -326,14 +331,24 @@ mod tests {
 
     #[test]
     fn it_can_open_with_an_error_already_showing() {
-        let editor = ConfigEditor::open(PathBuf::from("c.toml"), "x", Some("bad".into()));
+        let editor = ConfigEditor::open(
+            PathBuf::from("c.toml"),
+            "x",
+            Some("bad".into()),
+            Color::DarkGray,
+        );
         assert_eq!(editor.error(), Some("bad"));
         assert!(editor.is_load_problem());
     }
 
     #[test]
     fn a_failed_save_is_no_longer_a_load_problem() {
-        let mut editor = ConfigEditor::open(PathBuf::from("c.toml"), "[x\n", Some("bad".into()));
+        let mut editor = ConfigEditor::open(
+            PathBuf::from("c.toml"),
+            "[x\n",
+            Some("bad".into()),
+            Color::DarkGray,
+        );
 
         editor.handle_key(ctrl('s'));
 

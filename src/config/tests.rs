@@ -701,3 +701,60 @@ fn a_missing_key_is_only_warned_about_for_a_provider_that_is_used() {
         used.warnings()
     );
 }
+
+#[test]
+fn default_template_parses_with_ui_defaults() {
+    let config = parse_config(store::DEFAULT_TEMPLATE, None).unwrap();
+    assert_eq!(config.ui.theme, "corewave-dark");
+    assert_eq!(config.ui.surface, SurfaceMode::Transparent);
+    assert_eq!(config.ui.card_style, CardStyle::Rounded);
+    assert_eq!(config.ui.density, UiDensity::Comfortable);
+}
+
+#[test]
+fn unknown_ui_theme_is_rejected() {
+    let err = parse_config("[ui]\ntheme = \"cyberpunk-99\"\n", None)
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("ui.theme"), "{err}");
+    assert!(err.contains("cyberpunk-99"), "{err}");
+}
+
+#[test]
+fn set_ui_updates_fields_preserving_comments() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.toml");
+    std::fs::write(&path, "# user comment\n[ui]\ntheme = \"corewave-dark\"\n").unwrap();
+
+    store::set_ui(
+        &path,
+        &store::UiUpdate {
+            theme: Some("gentle-neon".into()),
+            surface: Some(SurfaceMode::Tinted),
+            card_style: Some(CardStyle::Float),
+            density: Some(UiDensity::Compact),
+        },
+    )
+    .unwrap();
+
+    let text = std::fs::read_to_string(&path).unwrap();
+    assert!(text.contains("# user comment"), "{text}");
+    let reloaded = parse_config(&text, Some(&path)).unwrap();
+    assert_eq!(reloaded.ui.theme, "gentle-neon");
+    assert_eq!(reloaded.ui.surface, SurfaceMode::Tinted);
+    assert_eq!(reloaded.ui.card_style, CardStyle::Float);
+    assert_eq!(reloaded.ui.density, UiDensity::Compact);
+}
+
+#[test]
+fn a_project_file_cannot_set_ui() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join(paths::PROJECT_FILE),
+        "[ui]\ntheme = \"gentle-neon\"\n",
+    )
+    .unwrap();
+
+    let err = store::load(&dir.path().join("missing.toml"), dir.path()).unwrap_err();
+    assert!(matches!(err, ConfigError::Parse { .. }), "{err}");
+}

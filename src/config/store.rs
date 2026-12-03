@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use toml_edit::{DocumentMut, Item, Table, TableLike};
 
 use super::error::ConfigError;
-use super::model::{Config, ProjectOverlay, ProviderId, Role};
+use super::model::{CardStyle, Config, ProjectOverlay, ProviderId, Role, SurfaceMode, UiDensity};
 use super::paths;
 use super::secret::Secret;
 
@@ -152,6 +152,36 @@ pub fn set_mod_enabled(path: &Path, name: &str, enabled: bool) -> Result<(), Con
         let mods = child_table(doc.as_table_mut(), "mods", "mods", false)?;
         let table = child_table(mods, "enabled", "mods.enabled", false)?;
         set_value(table, name, toml_edit::Value::from(enabled));
+        Ok(())
+    })
+}
+
+/// Partial update to `[ui]`. `None` leaves the existing value untouched.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct UiUpdate {
+    pub theme: Option<String>,
+    pub surface: Option<SurfaceMode>,
+    pub card_style: Option<CardStyle>,
+    pub density: Option<UiDensity>,
+}
+
+/// Updates `[ui]` in the file at `path`, preserving user comments and
+/// formatting, and validating before anything is written.
+pub fn set_ui(path: &Path, change: &UiUpdate) -> Result<(), ConfigError> {
+    update(path, |doc| {
+        let ui = child_table(doc.as_table_mut(), "ui", "ui", false)?;
+        if let Some(theme) = &change.theme {
+            set_string(ui, "theme", theme);
+        }
+        if let Some(surface) = change.surface {
+            set_string(ui, "surface", surface.as_str());
+        }
+        if let Some(card_style) = change.card_style {
+            set_string(ui, "card_style", card_style.as_str());
+        }
+        if let Some(density) = change.density {
+            set_string(ui, "density", density.as_str());
+        }
         Ok(())
     })
 }

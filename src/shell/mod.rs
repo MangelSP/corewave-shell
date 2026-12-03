@@ -19,6 +19,7 @@ mod term;
 #[cfg(test)]
 mod testutil;
 mod text;
+mod theme;
 mod ui;
 mod views;
 

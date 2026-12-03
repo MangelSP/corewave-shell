@@ -1454,3 +1454,90 @@ fn attach_attachments_and_media_setup_commands_produce_expected_effects() {
     let rendered = screen(&mut app, 100, 24);
     assert!(rendered.contains("ATTACH:1"), "{rendered}");
 }
+
+// --- Feature 5.4-A: Theme Engine & Chrome ----------------------------------
+
+#[test]
+fn theme_command_updates_ui_config_and_emits_set_ui() {
+    let mut app = app();
+
+    let list_effects = send(&mut app, "/theme");
+    assert!(list_effects.is_empty());
+    assert!(last(&app).text.contains("corewave-dark"));
+
+    let preset_effects = send(&mut app, "/theme gentle-neon");
+    assert_eq!(app.config.ui.theme, "gentle-neon");
+    assert_eq!(
+        preset_effects,
+        vec![Effect::SetUi(crate::config::store::UiUpdate {
+            theme: Some("gentle-neon".into()),
+            ..Default::default()
+        })]
+    );
+
+    let surface_effects = send(&mut app, "/theme surface tinted");
+    assert_eq!(app.config.ui.surface, crate::config::SurfaceMode::Tinted);
+    assert_eq!(
+        surface_effects,
+        vec![Effect::SetUi(crate::config::store::UiUpdate {
+            surface: Some(crate::config::SurfaceMode::Tinted),
+            ..Default::default()
+        })]
+    );
+
+    let style_effects = send(&mut app, "/theme style float");
+    assert_eq!(app.config.ui.card_style, crate::config::CardStyle::Float);
+    assert_eq!(
+        style_effects,
+        vec![Effect::SetUi(crate::config::store::UiUpdate {
+            card_style: Some(crate::config::CardStyle::Float),
+            ..Default::default()
+        })]
+    );
+
+    let density_effects = send(&mut app, "/theme density compact");
+    assert_eq!(app.config.ui.density, crate::config::UiDensity::Compact);
+    assert_eq!(
+        density_effects,
+        vec![Effect::SetUi(crate::config::store::UiUpdate {
+            density: Some(crate::config::UiDensity::Compact),
+            ..Default::default()
+        })]
+    );
+}
+
+#[test]
+fn gentle_neon_tinted_surface_and_float_style_render_expected_colors() {
+    let mut app = app();
+    send(&mut app, "/theme gentle-neon");
+    send(&mut app, "/theme surface tinted");
+    send(&mut app, "/theme style float");
+
+    let mut term = terminal(100, 24);
+    term.draw(|frame| ui::draw(frame, &mut app)).unwrap();
+    let buffer = term.backend().buffer();
+
+    // Tinted surface applies gentle-neon's RGB surface_bg to the background.
+    assert_eq!(buffer[(0, 0)].bg, Color::Rgb(0, 240, 255));
+    assert_eq!(buffer[(99, 23)].bg, Color::Rgb(14, 16, 28));
+}
+
+#[test]
+fn compact_density_omits_blank_separator_between_turns() {
+    let mut comfortable = app();
+    comfortable.transcript = vec![Entry::user("one"), Entry::assistant("two")];
+    let out_comfortable = screen(&mut comfortable, 80, 12);
+
+    let mut compact = app();
+    compact.transcript = vec![Entry::user("one"), Entry::assistant("two")];
+    send(&mut compact, "/theme density compact");
+    // Reset transcript to just the two turns for a direct comparison.
+    compact.transcript = vec![Entry::user("one"), Entry::assistant("two")];
+    let out_compact = screen(&mut compact, 80, 12);
+
+    assert!(
+        out_comfortable.contains("❯ one\n\n◆ two"),
+        "{out_comfortable}"
+    );
+    assert!(out_compact.contains("❯ one\n◆ two"), "{out_compact}");
+}
