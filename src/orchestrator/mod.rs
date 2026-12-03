@@ -28,6 +28,7 @@ pub use plan::{Plan, Task, Verdict};
 
 use crate::config::{ProviderId, Role, RoleAssignment};
 use crate::mods::Mod;
+use crate::policy::InteractionMode;
 use crate::providers::{CompletionRequest, Message};
 use crate::runtime::context;
 use crate::runtime::{FailedAttempt, RuntimeError, RuntimeManager};
@@ -161,15 +162,52 @@ impl Orchestrator {
         }
     }
 
+    #[allow(dead_code)]
     pub async fn run(
         &self,
         goal: &str,
         workspace: Option<PathBuf>,
     ) -> Result<Report, OrchestratorError> {
-        self.emit(Event::Planning);
+        self.run_mode(goal, workspace, InteractionMode::Execute, true)
+            .await
+    }
+
+    /// Runs `goal` respecting the resolved [`InteractionMode`] and whether
+    /// workspace writes are authorized by the active permission policy.
+    pub async fn run_mode(
+        &self,
+        goal: &str,
+        workspace: Option<PathBuf>,
+        mode: InteractionMode,
+        allow_workspace_write: bool,
+    ) -> Result<Report, OrchestratorError> {
         let all_mods: Vec<&Mod> = self.mods.iter().collect();
+        match mode {
+            InteractionMode::Chat => {
+                return self.run_direct(goal, prompts::CHAT_SYSTEM, &all_mods).await;
+            }
+            InteractionMode::Research => {
+                return self
+                    .run_direct(goal, prompts::RESEARCH_SYSTEM, &all_mods)
+                    .await;
+            }
+            InteractionMode::Plan => {
+                return self
+                    .run_direct(goal, prompts::PLAN_ONLY_SYSTEM, &all_mods)
+                    .await;
+            }
+            InteractionMode::Execute | InteractionMode::Auto => {}
+        }
+
+        let effective_workspace = if allow_workspace_write {
+            workspace
+        } else {
+            None
+        };
+
+        self.emit(Event::Planning);
         let role_workspace = self.runtime.role_workspace_access().await;
-        let planner = prompts::planner(&role_workspace, workspace.is_some(), &all_mods);
+        let planner = prompts::planner(&role_workspace, effective_workspace.is_some(), &all_mods);
         let reviewer = prompts::with_standing(prompts::REVIEWER, &all_mods);
         let plan: Plan = self
             .ask_json(
@@ -202,7 +240,7 @@ impl Orchestrator {
                 BTreeMap::new(),
                 everything,
                 &BTreeMap::new(),
-                workspace.as_ref(),
+                effective_workspace.as_ref(),
             )
             .await;
 
@@ -258,7 +296,7 @@ impl Orchestrator {
                 rework.insert(id.clone(), prompts::rework_note(&verdict, previous, limit));
             }
             finished = self
-                .execute(&plan, finished, redo, &rework, workspace.as_ref())
+                .execute(&plan, finished, redo, &rework, effective_workspace.as_ref())
                 .await;
         };
 
@@ -274,6 +312,31 @@ impl Orchestrator {
             verdict: Some(verdict),
             answer,
             revisions,
+        })
+    }
+
+    async fn run_direct(
+        &self,
+        goal: &str,
+        base_system: &str,
+        mods: &[&Mod],
+    ) -> Result<Report, OrchestratorError> {
+        let system = prompts::with_standing(base_system, mods);
+        let request = CompletionRequest::new("", goal)
+            .with_system(system)
+            .with_max_tokens(PLAN_MAX_TOKENS);
+        let completion = self.runtime.run_orchestrator(request).await?;
+        let answer = completion.text.trim().to_owned();
+        Ok(Report {
+            plan: Plan {
+                summary: String::new(),
+                direct_answer: Some(answer.clone()),
+                tasks: Vec::new(),
+            },
+            outcomes: Vec::new(),
+            verdict: None,
+            answer,
+            revisions: 0,
         })
     }
 

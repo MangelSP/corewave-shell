@@ -8,6 +8,7 @@ mod discovery;
 mod extension;
 mod mods;
 mod orchestrator;
+mod policy;
 mod providers;
 mod runtime;
 mod shell;
@@ -39,9 +40,16 @@ async fn main() -> Result<()> {
         }) => commands::swap(&global_path, role, provider, &model).await,
         Some(Command::Detect { apply }) => commands::detect(&global_path, apply).await,
         Some(Command::Run { goal, workspace }) => {
-            commands::run(&global_path, &goal.join(" "), workspace).await
+            commands::run(
+                &global_path,
+                &goal.join(" "),
+                workspace,
+                cli.mode,
+                cli.permissions,
+            )
+            .await
         }
-        None => shell::run(&global_path).await,
+        None => shell::run(&global_path, cli.mode, cli.permissions).await,
     }
 }
 

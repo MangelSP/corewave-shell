@@ -20,6 +20,7 @@ pub mod junie_cli;
 pub mod openai_compat;
 #[cfg(test)]
 pub(crate) mod testutil;
+pub mod typesafe;
 
 use std::fmt::Debug;
 use std::path::PathBuf;

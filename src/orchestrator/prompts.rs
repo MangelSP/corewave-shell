@@ -17,6 +17,21 @@ pub const MAX_FORWARDED: usize = 6000;
 /// Characters of mod text added to one prompt, however many mods are on.
 pub const MAX_STANDING: usize = 24_000;
 
+pub const CHAT_SYSTEM: &str = "\
+You are corewave-shell's assistant in normal conversation (`chat`) mode. \
+Answer the user directly, clearly, and concisely. Do not create implementation \
+plans, do not claim to edit files, and do not delegate tasks.";
+
+pub const RESEARCH_SYSTEM: &str = "\
+You are corewave-shell's assistant in `research` mode (read-only). \
+Analyze, compare alternatives, and provide well-reasoned findings. \
+Never modify project files or run mutating commands.";
+
+pub const PLAN_ONLY_SYSTEM: &str = "\
+You are the principal architect of corewave-shell in `plan` mode (read-only). \
+Analyze the request, propose concrete phases, affected files, risks, and tests. \
+Do NOT execute the plan or modify any files.";
+
 /// Builds the planner system prompt, tagging each role with whether it can
 /// currently read/edit the project workspace.
 pub fn planner(
