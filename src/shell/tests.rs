@@ -1768,3 +1768,52 @@ fn status_bar_shows_ctx_gauge_when_conversation_has_turns() {
     assert!(rendered.contains("ctx ["), "{rendered}");
     assert!(rendered.contains('%'), "{rendered}");
 }
+
+#[test]
+fn live_usage_and_cost_render_in_status_bar_and_activity_rail_and_update_on_snapshot() {
+    let mut app = app();
+    app.update(Msg::Progress(crate::orchestrator::Event::PlanReady {
+        tasks: vec![crate::orchestrator::TaskSummary {
+            id: "t1".into(),
+            role: Role::Coder,
+            instruction: "implement live usage".into(),
+        }],
+    }));
+
+    let empty = screen(&mut app, 120, 35);
+    assert!(empty.contains("Usage (live)"), "{empty}");
+    assert!(empty.contains("No calls yet"), "{empty}");
+    assert!(!empty.contains("tok:"), "{empty}");
+
+    let mut snap = snapshot();
+    snap.usage.insert(
+        ProviderId::Deepseek,
+        crate::runtime::ProviderUsage {
+            calls: 2,
+            failures: 0,
+            input_tokens: 4_000,
+            output_tokens: 2_200,
+            reported_cost_micro_usd: 0,
+            estimated_cost_micro_usd: 8_400,
+        },
+    );
+    snap.usage.insert(
+        ProviderId::ClaudeCode,
+        crate::runtime::ProviderUsage {
+            calls: 1,
+            failures: 0,
+            input_tokens: 1_000,
+            output_tokens: 500,
+            reported_cost_micro_usd: 12_000,
+            estimated_cost_micro_usd: 12_000,
+        },
+    );
+    app.update(Msg::Snapshot(Box::new(snap)));
+
+    let rendered = screen(&mut app, 120, 35);
+    assert!(rendered.contains("tok:7.7k"), "{rendered}");
+    assert!(rendered.contains("$0.0084+$0.0120(sub)"), "{rendered}");
+    assert!(rendered.contains("Calls: 3"), "{rendered}");
+    assert!(rendered.contains("deepseek"), "{rendered}");
+    assert!(rendered.contains("claude_code"), "{rendered}");
+}

@@ -18,6 +18,9 @@ use super::slash::CommandInfo;
 use super::text::{approx_tokens, truncate, wrap};
 use super::theme::Theme;
 use crate::config::{CardStyle, Role, SurfaceMode, UiConfig, UiDensity};
+use crate::runtime::{
+    format_compact_tokens, format_live_cost, format_usd, is_subscription_provider, summarize,
+};
 
 const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 const MAX_INPUT_LINES: u16 = 6;
@@ -793,7 +796,75 @@ fn draw_rail(frame: &mut Frame, app: &App, area: Rect, theme: &Theme, ui_cfg: &U
         }
     }
 
-    frame.render_widget(Paragraph::new(lines), inner);
+    let totals = summarize(&app.usage);
+    let (tasks_area, usage_area) = if inner.height >= 10 {
+        let active_providers = app.usage.values().filter(|u| u.calls > 0).count().min(3);
+        let usage_rows = if totals.calls == 0 {
+            2u16
+        } else {
+            3u16 + u16::try_from(active_providers).unwrap_or(3)
+        };
+        let [top, bottom] =
+            Layout::vertical([Constraint::Min(3), Constraint::Length(usage_rows)]).areas(inner);
+        (top, Some(bottom))
+    } else {
+        (inner, None)
+    };
+
+    frame.render_widget(Paragraph::new(lines), tasks_area);
+
+    if let Some(usage_rect) = usage_area {
+        let mut usage_lines: Vec<Line> = Vec::new();
+        usage_lines.push(Line::from(Span::styled(
+            truncate("── Usage (live) ──", max_w),
+            Style::new().fg(theme.accent).bold(),
+        )));
+        if totals.calls == 0 {
+            usage_lines.push(Line::from(Span::styled(
+                truncate("No calls yet", max_w),
+                theme.dim_style(),
+            )));
+        } else {
+            let tok_line = format!(
+                "Calls: {}  Tok: {} in / {} out",
+                totals.calls,
+                format_compact_tokens(totals.input_tokens),
+                format_compact_tokens(totals.output_tokens)
+            );
+            usage_lines.push(Line::from(Span::styled(
+                truncate(&tok_line, max_w),
+                theme.dim_style(),
+            )));
+            let cost_color = if totals.api_cost_micro_usd >= 1_000_000 {
+                theme.warn
+            } else {
+                theme.ok
+            };
+            usage_lines.push(Line::from(Span::styled(
+                truncate(&format!("Cost: {}", format_live_cost(&totals)), max_w),
+                Style::new().fg(cost_color).bold(),
+            )));
+            for (&id, entry) in app.usage.iter().filter(|(_, u)| u.calls > 0).take(3) {
+                let cost = entry.effective_cost_micro_usd();
+                let cost_str = if is_subscription_provider(id) {
+                    format!("{}(sub)", format_usd(cost))
+                } else {
+                    format_usd(cost)
+                };
+                let row = format!(
+                    "  {}  {}  {}",
+                    id,
+                    format_compact_tokens(entry.input_tokens.saturating_add(entry.output_tokens)),
+                    cost_str
+                );
+                usage_lines.push(Line::from(Span::styled(
+                    truncate(&row, max_w),
+                    theme.dim_style(),
+                )));
+            }
+        }
+        frame.render_widget(Paragraph::new(usage_lines), usage_rect);
+    }
 }
 
 fn draw_changes(
@@ -994,6 +1065,20 @@ fn draw_status(frame: &mut Frame, app: &App, area: Rect, theme: &Theme) {
             right.push_str(&format!("  ATTACH:{}", app.attachments.len()));
         }
         let mut spans = vec![Span::styled(format!("{right} "), theme.dim_style())];
+        let totals = summarize(&app.usage);
+        if totals.calls > 0 && area.width >= 72 {
+            let pill_color = if totals.api_cost_micro_usd >= 1_000_000 {
+                theme.warn
+            } else {
+                theme.accent
+            };
+            let pill = format!(
+                " tok:{} {} ",
+                format_compact_tokens(totals.total_tokens()),
+                format_live_cost(&totals)
+            );
+            spans.push(Span::styled(pill, Style::new().fg(pill_color)));
+        }
         if !app.conversation.is_empty() {
             let (gauge, pct) = format_ctx_gauge(
                 app.context_tokens(),

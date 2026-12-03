@@ -560,8 +560,10 @@ async fn run_goal(
         let sender = sender.clone();
         tokio::spawn(async move {
             while let Some(event) = received.recv().await {
-                let counts_changed =
-                    matches!(event, Event::TaskFinished { .. } | Event::Validating);
+                let counts_changed = matches!(
+                    event,
+                    Event::PlanReady { .. } | Event::TaskFinished { .. } | Event::Validating
+                );
                 send(&sender, Msg::Progress(event));
                 if counts_changed {
                     send_snapshot(&runtime, &sender).await;

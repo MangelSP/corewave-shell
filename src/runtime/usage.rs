@@ -84,6 +84,64 @@ pub fn format_usd(micro_usd: u64) -> String {
     }
 }
 
+/// Aggregated session usage across all providers for live TUI display.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct UsageTotals {
+    pub calls: u64,
+    pub failures: u64,
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub api_cost_micro_usd: u64,
+    pub sub_cost_micro_usd: u64,
+}
+
+impl UsageTotals {
+    pub fn total_tokens(&self) -> u64 {
+        self.input_tokens.saturating_add(self.output_tokens)
+    }
+}
+
+/// Summarizes per-provider usage into API vs subscription totals.
+pub fn summarize(usage: &BTreeMap<ProviderId, ProviderUsage>) -> UsageTotals {
+    let mut totals = UsageTotals::default();
+    for (&id, entry) in usage {
+        totals.calls = totals.calls.saturating_add(entry.calls);
+        totals.failures = totals.failures.saturating_add(entry.failures);
+        totals.input_tokens = totals.input_tokens.saturating_add(entry.input_tokens);
+        totals.output_tokens = totals.output_tokens.saturating_add(entry.output_tokens);
+        let cost = entry.effective_cost_micro_usd();
+        if is_subscription_provider(id) {
+            totals.sub_cost_micro_usd = totals.sub_cost_micro_usd.saturating_add(cost);
+        } else {
+            totals.api_cost_micro_usd = totals.api_cost_micro_usd.saturating_add(cost);
+        }
+    }
+    totals
+}
+
+/// Formats token counts compactly (`850`, `6.2k`, `48k`, `1.2M`).
+pub fn format_compact_tokens(n: u64) -> String {
+    if n < 1_000 {
+        format!("{n}")
+    } else if n < 10_000 {
+        format!("{:.1}k", n as f64 / 1_000.0)
+    } else if n < 1_000_000 {
+        format!("{}k", n / 1_000)
+    } else {
+        format!("{:.1}M", n as f64 / 1_000_000.0)
+    }
+}
+
+/// Formats combined API and subscription costs for compact live display.
+pub fn format_live_cost(totals: &UsageTotals) -> String {
+    match (totals.api_cost_micro_usd, totals.sub_cost_micro_usd) {
+        (api, sub) if api > 0 && sub > 0 => format!("{}+{}(sub)", format_usd(api), format_usd(sub)),
+        (api, _) if api > 0 => format_usd(api),
+        (_, sub) if sub > 0 => format!("{}(sub)", format_usd(sub)),
+        _ => "$0.0000".to_owned(),
+    }
+}
+
 #[derive(Debug, Default)]
 pub struct UsageTracker {
     totals: Mutex<BTreeMap<ProviderId, ProviderUsage>>,
@@ -178,5 +236,52 @@ mod tests {
         );
         assert!(is_subscription_provider(ProviderId::ClaudeCode));
         assert!(!is_subscription_provider(ProviderId::Anthropic));
+    }
+
+    #[test]
+    fn summarize_and_live_format_handle_api_sub_mixed_and_zero() {
+        let mut map = BTreeMap::new();
+        assert_eq!(format_live_cost(&summarize(&map)), "$0.0000");
+
+        map.insert(
+            ProviderId::Deepseek,
+            ProviderUsage {
+                calls: 2,
+                failures: 0,
+                input_tokens: 4_000,
+                output_tokens: 2_200,
+                reported_cost_micro_usd: 0,
+                estimated_cost_micro_usd: 8_400,
+            },
+        );
+        let api_only = summarize(&map);
+        assert_eq!(api_only.total_tokens(), 6_200);
+        assert_eq!(format_compact_tokens(api_only.total_tokens()), "6.2k");
+        assert_eq!(format_live_cost(&api_only), "$0.0084");
+
+        map.insert(
+            ProviderId::ClaudeCode,
+            ProviderUsage {
+                calls: 1,
+                failures: 0,
+                input_tokens: 1_000,
+                output_tokens: 500,
+                reported_cost_micro_usd: 12_000,
+                estimated_cost_micro_usd: 12_000,
+            },
+        );
+        let mixed = summarize(&map);
+        assert_eq!(mixed.calls, 3);
+        assert_eq!(mixed.api_cost_micro_usd, 8_400);
+        assert_eq!(mixed.sub_cost_micro_usd, 12_000);
+        assert_eq!(format_live_cost(&mixed), "$0.0084+$0.0120(sub)");
+
+        map.remove(&ProviderId::Deepseek);
+        let sub_only = summarize(&map);
+        assert_eq!(format_live_cost(&sub_only), "$0.0120(sub)");
+
+        assert_eq!(format_compact_tokens(850), "850");
+        assert_eq!(format_compact_tokens(48_200), "48k");
+        assert_eq!(format_compact_tokens(1_250_000), "1.2M");
     }
 }
