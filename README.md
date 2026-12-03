@@ -34,7 +34,7 @@ Requires a stable Rust toolchain (1.88+) and a C compiler (the TLS stack
 builds `aws-lc`; on macOS the Xcode Command Line Tools are enough).
 
 ```bash
-git clone <this-repository-url>
+git clone https://github.com/MangelSP/corewave-shell.git
 cd corewave-shell
 cargo install --path .
 ```
