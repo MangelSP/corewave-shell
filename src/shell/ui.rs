@@ -540,9 +540,13 @@ fn draw_status(frame: &mut Frame, app: &App, area: Rect) {
 
     if matches!(app.mode, Mode::Chat) {
         let mut right = format!(
-            "MODE:{}  PERM:{} ",
+            "MODE:{}  PERM:{}",
             app.interaction_mode, app.permission_mode
         );
+        if !app.attachments.is_empty() {
+            right.push_str(&format!("  ATTACH:{}", app.attachments.len()));
+        }
+        right.push(' ');
         if !app.conversation.is_empty() {
             right = format!(
                 "{right} context ~{} / {} tokens ",

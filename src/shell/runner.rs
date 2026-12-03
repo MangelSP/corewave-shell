@@ -2,16 +2,21 @@
 //! reloads the providers. Results come back to the app as messages.
 
 use std::path::PathBuf;
+use std::sync::Arc;
 
+use tokio::sync::Mutex;
 use tokio::sync::mpsc::{self, UnboundedSender};
 use tokio::task::JoinHandle;
 
 use super::app::{DetectMode, Effect, Msg, ShellContext, Snapshot};
 use super::login::Submission;
+use super::slash::{AttachTarget, AttachmentsAction};
 use crate::config::store::{self, KeyUpdate};
 use crate::config::{Config, ConfigError, ProviderId};
 use crate::discovery::{self, Search};
 use crate::extension::Loaded;
+use crate::media::security::MediaLimits;
+use crate::media::{self, MediaStore};
 use crate::mods::{self, Mod};
 use crate::orchestrator::{Event, Orchestrator};
 use crate::policy::InteractionMode;
@@ -37,6 +42,8 @@ pub struct Runner {
     task: Option<JoinHandle<()>>,
     /// Where `/detect` looks for AI tools.
     search: Search,
+    /// Session-scoped repository of attached media and extracted context.
+    media: Arc<Mutex<MediaStore>>,
 }
 
 impl Runner {
@@ -47,6 +54,9 @@ impl Runner {
             sender,
             task: None,
             search: Search::from_env(),
+            media: Arc::new(Mutex::new(
+                MediaStore::new(MediaLimits::default()).expect("temp dir for media store"),
+            )),
         }
     }
 
@@ -77,10 +87,12 @@ impl Runner {
                 mode,
                 allow_workspace_write,
             } => {
+                let media = Arc::clone(&self.media);
                 self.task = Some(tokio::spawn(run_goal(
                     runtime,
                     ctx,
                     sender,
+                    media,
                     prompt,
                     mode,
                     allow_workspace_write,
@@ -200,6 +212,20 @@ impl Runner {
             Effect::Detect(mode) => {
                 tokio::spawn(detect(runtime, ctx, sender, self.search.clone(), mode));
             }
+            Effect::Attach(target) => {
+                let media = Arc::clone(&self.media);
+                tokio::spawn(handle_attach(media, ctx, sender, target));
+            }
+            Effect::Attachments(action) => {
+                let media = Arc::clone(&self.media);
+                tokio::spawn(handle_attachments(media, sender, action));
+            }
+            Effect::MediaSetup => {
+                tokio::spawn(async move {
+                    let report = media::analyzer::analyze().await;
+                    send(&sender, Msg::Info(report.format_report()));
+                });
+            }
         }
     }
 }
@@ -300,10 +326,136 @@ async fn classify_and_send(
     );
 }
 
+async fn handle_attach(
+    media: Arc<Mutex<MediaStore>>,
+    ctx: ShellContext,
+    sender: UnboundedSender<Msg>,
+    target: AttachTarget,
+) {
+    let mut store = media.lock().await;
+    let res = match target {
+        AttachTarget::File(raw) => {
+            let p = PathBuf::from(&raw);
+            let path = if p.is_absolute() { p } else { ctx.cwd.join(p) };
+            store.attach_file(&path, Some(&ctx.cwd)).await.map(|r| {
+                format!(
+                    "Attached `{}` ({}, {}, {}).",
+                    r.name, r.id, r.kind, r.status
+                )
+            })
+        }
+        AttachTarget::Folder(raw) => {
+            let p = PathBuf::from(&raw);
+            let path = if p.is_absolute() { p } else { ctx.cwd.join(p) };
+            store
+                .attach_folder(&path, Some(&ctx.cwd))
+                .await
+                .map(|r| format!("Indexed `{}` ({}, {}).", r.name, r.id, r.status))
+        }
+        AttachTarget::Url(url) => store
+            .attach_url(&url)
+            .map(|r| format!("Referenced URL `{}` ({}).", r.name, r.id)),
+        AttachTarget::Clipboard => {
+            let temp_root = store.temp_path().to_path_buf();
+            match media::clipboard::read_clipboard(&temp_root).await {
+                media::clipboard::ClipboardContent::Text(text) => {
+                    let path = temp_root.join("clipboard.txt");
+                    match std::fs::write(&path, text) {
+                        Ok(()) => store
+                            .attach_file(&path, Some(&temp_root))
+                            .await
+                            .map(|r| format!("Attached clipboard text ({}).", r.id)),
+                        Err(e) => Err(format!("could not stage clipboard text: {e}")),
+                    }
+                }
+                media::clipboard::ClipboardContent::ImagePath(path) => store
+                    .attach_file(&path, Some(&temp_root))
+                    .await
+                    .map(|r| format!("Attached clipboard image ({}, {}).", r.id, r.status)),
+                media::clipboard::ClipboardContent::Unsupported(msg) => Err(msg),
+            }
+        }
+    };
+    match res {
+        Ok(msg) => {
+            send(&sender, Msg::Info(msg));
+            send(&sender, Msg::AttachmentsUpdated(store.summaries()));
+        }
+        Err(err) => send(&sender, Msg::Failure(err)),
+    }
+}
+
+async fn handle_attachments(
+    media: Arc<Mutex<MediaStore>>,
+    sender: UnboundedSender<Msg>,
+    action: AttachmentsAction,
+) {
+    let mut store = media.lock().await;
+    match action {
+        AttachmentsAction::List => {
+            let items = store.summaries();
+            if items.is_empty() {
+                send(&sender, Msg::Info("No attachments staged.".to_owned()));
+            } else {
+                let lines: Vec<String> = items
+                    .iter()
+                    .map(|a| {
+                        format!(
+                            "- {} `{}` ({}, {} B, {}, ~{} tok)",
+                            a.id, a.name, a.kind, a.size_bytes, a.status, a.estimated_tokens
+                        )
+                    })
+                    .collect();
+                send(&sender, Msg::Info(lines.join("\n")));
+            }
+        }
+        AttachmentsAction::Clear => {
+            store.clear();
+            send(&sender, Msg::AttachmentsUpdated(Vec::new()));
+            send(&sender, Msg::Info("Cleared all attachments.".to_owned()));
+        }
+        AttachmentsAction::Remove(id) => {
+            if store.remove(&id) {
+                send(&sender, Msg::AttachmentsUpdated(store.summaries()));
+                send(&sender, Msg::Info(format!("Removed `{id}`.")));
+            } else {
+                send(&sender, Msg::Failure(format!("No attachment `{id}`.")));
+            }
+        }
+        AttachmentsAction::Inspect(id) => match store.inspect(&id) {
+            Some(r) => {
+                let preview = r
+                    .extracted_text
+                    .as_deref()
+                    .unwrap_or("(no extracted text)")
+                    .chars()
+                    .take(1200)
+                    .collect::<String>();
+                send(
+                    &sender,
+                    Msg::Info(format!(
+                        "{} `{}` ({}, {}, {} B)\nProcessors: {}\n{}\n\n{}",
+                        r.id,
+                        r.name,
+                        r.kind,
+                        r.status,
+                        r.size_bytes,
+                        r.processors.join(", "),
+                        r.warnings.join(" | "),
+                        preview
+                    )),
+                );
+            }
+            None => send(&sender, Msg::Failure(format!("No attachment `{id}`."))),
+        },
+    }
+}
+
 async fn run_goal(
     runtime: RuntimeManager,
     ctx: ShellContext,
     sender: UnboundedSender<Msg>,
+    media: Arc<Mutex<MediaStore>>,
     prompt: String,
     mode: InteractionMode,
     allow_workspace_write: bool,
@@ -312,6 +464,23 @@ async fn run_goal(
 
     // Mods are read fresh for every goal, so an edit applies at once.
     let config = runtime.config().await;
+    let prompt = {
+        let store = media.lock().await;
+        if store.is_empty() {
+            prompt
+        } else {
+            let adapted = media::adapt_for_provider(
+                &store,
+                config.orchestrator.provider,
+                &config.orchestrator.model,
+                16_000,
+            );
+            for w in &adapted.warnings {
+                send(&sender, Msg::Info(format!("media: {w}")));
+            }
+            format!("{}\n\n{prompt}", adapted.prompt_block)
+        }
+    };
     let active = blocking(move || mods::active(&config)).await;
     for warning in active.warnings {
         send(&sender, Msg::Failure(warning));

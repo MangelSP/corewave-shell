@@ -18,12 +18,13 @@ use super::editor::{self, ConfigEditor};
 use super::login::{self, LoginWizard, Submission};
 use super::picker::{self, ModelPicker, Target};
 use super::slash::{
-    self, Command, CommandInfo, ConfigAction, DetectAction, ModsAction, PermissionsAction,
-    SkillsAction,
+    self, AttachTarget, AttachmentsAction, Command, CommandInfo, ConfigAction, DetectAction,
+    ModsAction, PermissionsAction, SkillsAction,
 };
 use super::views;
 use crate::commands::describe;
 use crate::config::{Config, ProviderId, Role};
+use crate::media::AttachmentSummary;
 use crate::orchestrator::{self, Report};
 use crate::policy::intent::IntentOutcome;
 use crate::policy::{
@@ -132,6 +133,7 @@ pub enum Msg {
         prompt: String,
         outcome: IntentOutcome,
     },
+    AttachmentsUpdated(Vec<AttachmentSummary>),
     Info(String),
     Failure(String),
 }
@@ -174,6 +176,9 @@ pub enum Effect {
     ListMods,
     ToggleMod(String),
     Detect(DetectMode),
+    Attach(AttachTarget),
+    Attachments(AttachmentsAction),
+    MediaSetup,
 }
 
 /// How much of the findings `Effect::Detect` reports, and whether it acts.
@@ -200,6 +205,7 @@ pub struct App {
     pub mode: Mode,
     pub interaction_mode: InteractionMode,
     pub permission_mode: PermissionMode,
+    pub attachments: Vec<AttachmentSummary>,
     pub transcript: Vec<Entry>,
     pub input: TextArea<'static>,
     /// Lines the transcript is scrolled up from the bottom.
@@ -232,6 +238,7 @@ impl App {
             mode: Mode::Chat,
             interaction_mode,
             permission_mode,
+            attachments: Vec::new(),
             transcript,
             input: new_input(),
             scroll: 0,
@@ -340,6 +347,10 @@ impl App {
                 prompt,
                 outcome,
             } => self.on_classified(label, prompt, outcome),
+            Msg::AttachmentsUpdated(list) => {
+                self.attachments = list;
+                Vec::new()
+            }
             Msg::Info(text) => {
                 self.push(Entry::system(text));
                 Vec::new()
@@ -986,6 +997,9 @@ impl App {
                     self.say("Nothing running to cancel.".to_owned())
                 }
             }
+            Command::Attach(target) => vec![Effect::Attach(target)],
+            Command::Attachments(action) => vec![Effect::Attachments(action)],
+            Command::MediaSetup => vec![Effect::MediaSetup],
             Command::Quit => {
                 self.should_quit = true;
                 Vec::new()

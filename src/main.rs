@@ -6,6 +6,7 @@ mod commands;
 mod config;
 mod discovery;
 mod extension;
+mod media;
 mod mods;
 mod orchestrator;
 mod policy;
