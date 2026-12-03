@@ -253,6 +253,41 @@ Safety:
 3. **Validate.** Opus reviews the results. It may send work back **once**
    (each round spends quota); then the final answer is printed.
 
+### Failover between providers
+
+Off by default. When the provider serving a role has trouble of its own (HTTP
+429 or 5xx, a network error, a timeout), `cwsh` can hand the task to the next
+provider you listed for that role:
+
+```toml
+[failover]
+enabled = true
+
+[failover.chains]
+coder = [
+  { provider = "openai", model = "gpt-4o" },
+  { provider = "junie", model = "default" },
+]
+```
+
+Rules, on purpose:
+
+- It only moves to a **different provider** you list yourself. A chain that
+  names the provider already serving the role is rejected: retrying the same
+  provider with another account to get around its limits is not what this is for.
+- Only trouble with the provider itself counts. A bad key, a bad request or an
+  answer that could not be used is reported as it is, not hidden behind a
+  backup.
+- Each provider is tried once per call; a backup that cannot run (disabled, no
+  key) is skipped. If every provider fails, the error names all of them.
+- A switch is announced (`[task t1] coder: deepseek had trouble (...); openai
+  took over`) and `/cost` counts the failure and the success.
+- It lives in your global config only: a project's `.corewave.toml` cannot set
+  it, so a repository you cloned cannot route your prompts to another vendor.
+- Chains into Anthropic or Claude Code need `orchestrator.allow_fallback`, like
+  any worker role.
+- The orchestrator itself has no failover yet.
+
 Safety rails:
 
 - Subagent output reaches Opus wrapped in `<result>` tags and flagged as

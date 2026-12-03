@@ -519,3 +519,60 @@ async fn a_small_window_clips_what_the_worker_and_the_reviewer_receive() {
         to_the_reviewer.len()
     );
 }
+
+// --- failover ---------------------------------------------------------------
+
+#[tokio::test]
+async fn a_task_served_by_a_backup_says_so_and_still_completes() {
+    let dir = tempfile::tempdir().unwrap();
+    let anthropic = FakeProvider::new(ProviderId::Anthropic)
+        .replying(&[TWO_STEPS, APPROVED])
+        .shared();
+    let deepseek = FakeProvider::new(ProviderId::Deepseek)
+        .failing_with_http(429)
+        .shared();
+    let openai = FakeProvider::new(ProviderId::Openai).shared();
+    let mut config = Config::default();
+    config.failover.enabled = true;
+    config.failover.chains.insert(
+        Role::Coder,
+        vec![RoleAssignment {
+            provider: ProviderId::Openai,
+            model: "gpt-4o".to_owned(),
+        }],
+    );
+    let providers: Vec<Arc<dyn Provider>> = vec![anthropic, deepseek, openai];
+    let runtime = RuntimeManager::with_providers(config, dir.path().join("config.toml"), providers);
+    let (events, mut received) = tokio::sync::mpsc::unbounded_channel();
+
+    let report = Orchestrator::new(runtime)
+        .with_events(events)
+        .run("ship feature X", None)
+        .await
+        .unwrap();
+
+    assert!(report.approved());
+    let t1 = &report.outcomes[0];
+    assert!(matches!(t1.status, TaskStatus::Done { .. }));
+    assert_eq!(t1.assignment.as_ref().unwrap().provider, ProviderId::Openai);
+
+    let mut failed_over = None;
+    while let Ok(event) = received.try_recv() {
+        if let Event::FailedOver { .. } = event {
+            failed_over = Some(event);
+        }
+    }
+    let event = failed_over.expect("the switch is announced");
+    let line = crate::commands::describe(&event, "opus");
+    assert!(
+        line.contains("[task t1] coder: deepseek had trouble"),
+        "{line}"
+    );
+    assert!(line.contains("openai took over"), "{line}");
+    match event {
+        Event::FailedOver { from, to, .. } => {
+            assert_eq!((from, to), (ProviderId::Deepseek, ProviderId::Openai));
+        }
+        _ => unreachable!(),
+    }
+}

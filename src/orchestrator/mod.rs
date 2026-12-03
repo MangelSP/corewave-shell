@@ -26,11 +26,11 @@ use tokio::task::JoinSet;
 
 pub use plan::{Plan, Task, Verdict};
 
-use crate::config::{Role, RoleAssignment};
+use crate::config::{ProviderId, Role, RoleAssignment};
 use crate::mods::Mod;
 use crate::providers::{CompletionRequest, Message};
 use crate::runtime::context;
-use crate::runtime::{RuntimeError, RuntimeManager};
+use crate::runtime::{FailedAttempt, RuntimeError, RuntimeManager};
 
 /// How many times the reviewer may send work back. Each round spends quota.
 pub const MAX_REVISIONS: u32 = 1;
@@ -67,11 +67,29 @@ pub struct TaskOutcome {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Event {
     Planning,
-    Planned { tasks: usize },
-    TaskStarted { id: String, role: Role },
-    TaskFinished { id: String, success: bool },
+    Planned {
+        tasks: usize,
+    },
+    TaskStarted {
+        id: String,
+        role: Role,
+    },
+    TaskFinished {
+        id: String,
+        success: bool,
+    },
+    /// A role's provider had trouble of its own, so another served the task.
+    FailedOver {
+        id: String,
+        role: Role,
+        from: ProviderId,
+        to: ProviderId,
+        reason: String,
+    },
     Validating,
-    Revising { tasks: usize },
+    Revising {
+        tasks: usize,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -392,11 +410,22 @@ impl Orchestrator {
                 }
                 break;
             }
-            let outcome = running
+            let (outcome, failed_over) = running
                 .join_next()
                 .await
                 .expect("the set is not empty")
                 .expect("a task panicked");
+            for attempt in failed_over {
+                if let Some(served_by) = &outcome.assignment {
+                    self.emit(Event::FailedOver {
+                        id: outcome.task.id.clone(),
+                        role: outcome.task.role,
+                        from: attempt.assignment.provider,
+                        to: served_by.provider,
+                        reason: attempt.reason,
+                    });
+                }
+            }
             self.emit(Event::TaskFinished {
                 id: outcome.task.id.clone(),
                 success: matches!(outcome.status, TaskStatus::Done { .. }),
@@ -416,7 +445,7 @@ async fn run_task(
     rework: Option<String>,
     workspace: Option<PathBuf>,
     limit: usize,
-) -> TaskOutcome {
+) -> (TaskOutcome, Vec<FailedAttempt>) {
     let request = CompletionRequest::new(
         "",
         prompts::task_prompt(&task, &upstream, rework.as_deref(), limit),
@@ -425,20 +454,26 @@ async fn run_task(
     .with_workspace(workspace);
 
     match runtime.run_role(task.role, request).await {
-        Ok(output) => TaskOutcome {
-            task,
-            assignment: Some(output.assignment),
-            status: TaskStatus::Done {
-                output: output.completion.text,
+        Ok(output) => (
+            TaskOutcome {
+                task,
+                assignment: Some(output.assignment),
+                status: TaskStatus::Done {
+                    output: output.completion.text,
+                },
             },
-        },
-        Err(error) => TaskOutcome {
-            task,
-            assignment: None,
-            status: TaskStatus::Failed {
-                error: error.to_string(),
+            output.failed_over,
+        ),
+        Err(error) => (
+            TaskOutcome {
+                task,
+                assignment: None,
+                status: TaskStatus::Failed {
+                    error: error.to_string(),
+                },
             },
-        },
+            Vec::new(),
+        ),
     }
 }
 

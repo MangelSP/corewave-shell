@@ -297,12 +297,25 @@ impl Default for ContextConfig {
     }
 }
 
+/// What to do when the provider serving a role has trouble of its own (rate
+/// limit, server error, network, timeout). Only ever moves to a *different*
+/// provider you listed yourself; it is not a way to rotate accounts of one
+/// provider around its limits. Global config only: a project file cannot set it.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct FailoverConfig {
+    pub enabled: bool,
+    /// Per role, the providers to try next, in order.
+    pub chains: BTreeMap<Role, Vec<RoleAssignment>>,
+}
+
 /// The full, merged configuration.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Config {
     pub orchestrator: OrchestratorConfig,
     pub context: ContextConfig,
+    pub failover: FailoverConfig,
     pub providers: BTreeMap<ProviderId, ProviderConfig>,
     pub roles: BTreeMap<Role, RoleAssignment>,
     pub skills: SkillsConfig,
@@ -315,6 +328,7 @@ impl Default for Config {
         Self {
             orchestrator: OrchestratorConfig::default(),
             context: ContextConfig::default(),
+            failover: FailoverConfig::default(),
             providers: default_providers(),
             roles: default_roles(),
             skills: SkillsConfig::default(),
@@ -449,6 +463,37 @@ impl Config {
             }
         }
 
+        for (role, chain) in &self.failover.chains {
+            let primary = self.roles.get(role).map(|assignment| assignment.provider);
+            let mut seen = Vec::new();
+            for entry in chain {
+                if entry.model.trim().is_empty() {
+                    problems.push(format!("failover.chains.{role}: a model must not be empty"));
+                }
+                if Some(entry.provider) == primary {
+                    problems.push(format!(
+                        "failover.chains.{role} lists {}, which already serves {role}: \
+                         failover goes to a different provider",
+                        entry.provider
+                    ));
+                }
+                if seen.contains(&entry.provider) {
+                    problems.push(format!(
+                        "failover.chains.{role} lists {} twice",
+                        entry.provider
+                    ));
+                }
+                seen.push(entry.provider);
+                if entry.provider.spends_anthropic_quota() && !self.orchestrator.allow_fallback {
+                    problems.push(format!(
+                        "failover.chains.{role} uses {}, which is reserved for the \
+                         orchestrator; set orchestrator.allow_fallback = true to allow it",
+                        entry.provider
+                    ));
+                }
+            }
+        }
+
         for (id, provider) in &self.providers {
             if provider.max_concurrency == Some(0) {
                 problems.push(format!("providers.{id}.max_concurrency must be at least 1"));
@@ -495,6 +540,24 @@ impl Config {
                 warnings.push(format!(
                     "providers.{id} is enabled but no API key was found (run /login or set the env var)"
                 ));
+            }
+        }
+
+        if self.failover.enabled && self.failover.chains.values().all(Vec::is_empty) {
+            warnings.push("failover.enabled is true but no failover.chains are set".into());
+        }
+        for (role, chain) in &self.failover.chains {
+            for entry in chain {
+                let enabled = self
+                    .providers
+                    .get(&entry.provider)
+                    .is_some_and(|provider| provider.enabled);
+                if !enabled {
+                    warnings.push(format!(
+                        "failover.chains.{role} lists `{}`, which is disabled",
+                        entry.provider
+                    ));
+                }
             }
         }
 

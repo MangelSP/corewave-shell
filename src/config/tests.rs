@@ -566,3 +566,111 @@ fn nonsense_context_settings_are_all_reported() {
     );
     assert!(parse_config("[context]\ntypo = 1\n", None).is_err());
 }
+
+// --- failover ---------------------------------------------------------------
+
+#[test]
+fn failover_is_off_and_empty_by_default() {
+    let config = Config::default();
+    assert!(!config.failover.enabled);
+    assert!(config.failover.chains.is_empty());
+}
+
+#[test]
+fn a_failover_chain_to_other_providers_is_valid() {
+    let config = parse_config(
+        r#"
+        [failover]
+        enabled = true
+        [failover.chains]
+        coder = [
+          { provider = "openai", model = "gpt-4o" },
+          { provider = "junie", model = "default" },
+        ]
+        "#,
+        None,
+    )
+    .unwrap();
+
+    assert_eq!(config.failover.chains[&Role::Coder].len(), 2);
+    assert!(
+        config
+            .warnings()
+            .iter()
+            .any(|w| w.contains("`openai`, which is disabled"))
+    );
+}
+
+#[test]
+fn a_chain_that_returns_to_the_same_provider_is_refused() {
+    // coder is served by deepseek: that is "another account", not failover.
+    let err = parse_config(
+        r#"
+        [failover.chains]
+        coder = [{ provider = "deepseek", model = "deepseek-reasoner" }]
+        "#,
+        None,
+    )
+    .unwrap_err()
+    .to_string();
+
+    assert!(err.contains("already serves coder"), "{err}");
+    assert!(err.contains("different provider"), "{err}");
+}
+
+#[test]
+fn a_chain_cannot_list_a_provider_twice_or_use_an_empty_model() {
+    let err = parse_config(
+        r#"
+        [failover.chains]
+        coder = [
+          { provider = "openai", model = "gpt-4o" },
+          { provider = "openai", model = " " },
+        ]
+        "#,
+        None,
+    )
+    .unwrap_err()
+    .to_string();
+
+    assert!(err.contains("twice"), "{err}");
+    assert!(err.contains("model must not be empty"), "{err}");
+}
+
+#[test]
+fn a_chain_into_the_anthropic_quota_needs_the_same_opt_in() {
+    let text = r#"
+        [failover.chains]
+        coder = [{ provider = "claude_code", model = "default" }]
+    "#;
+    let err = parse_config(text, None).unwrap_err().to_string();
+    assert!(err.contains("allow_fallback"), "{err}");
+
+    let allowed = format!("[orchestrator]\nallow_fallback = true\n{text}");
+    assert!(parse_config(&allowed, None).is_ok());
+}
+
+#[test]
+fn enabling_failover_without_chains_is_warned_about() {
+    let config = parse_config("[failover]\nenabled = true\n", None).unwrap();
+    assert!(
+        config
+            .warnings()
+            .iter()
+            .any(|w| w.contains("no failover.chains"))
+    );
+}
+
+#[test]
+fn a_project_file_cannot_set_failover() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join(paths::PROJECT_FILE),
+        "[failover]\nenabled = true\n[failover.chains]\ncoder = [{ provider = \"openai\", model = \"gpt-4o\" }]\n",
+    )
+    .unwrap();
+
+    let err = store::load(&dir.path().join("missing.toml"), dir.path()).unwrap_err();
+
+    assert!(matches!(err, ConfigError::Parse { .. }), "{err}");
+}

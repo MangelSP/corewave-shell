@@ -141,6 +141,8 @@ pub struct FakeProvider {
     peak: AtomicUsize,
     calls: Mutex<Vec<CompletionRequest>>,
     script: Mutex<VecDeque<Result<String, String>>>,
+    /// When set, every request fails with this HTTP status.
+    http_status: Option<u16>,
 }
 
 impl FakeProvider {
@@ -153,7 +155,14 @@ impl FakeProvider {
             peak: AtomicUsize::new(0),
             calls: Mutex::new(Vec::new()),
             script: Mutex::new(VecDeque::new()),
+            http_status: None,
         }
+    }
+
+    /// Every request fails the way an API does: `429`, `503`, `401`...
+    pub fn failing_with_http(mut self, status: u16) -> Self {
+        self.http_status = Some(status);
+        self
     }
 
     pub fn delayed(mut self, delay: Duration) -> Self {
@@ -213,6 +222,14 @@ impl Provider for FakeProvider {
             tokio::time::sleep(self.delay).await;
         }
         self.running.fetch_sub(1, Ordering::SeqCst);
+
+        if let Some(status) = self.http_status {
+            return Err(ProviderError::Api {
+                provider: self.id,
+                status,
+                body: format!("simulated HTTP {status}"),
+            });
+        }
 
         let scripted = self.script.lock().unwrap().pop_front();
         match scripted {

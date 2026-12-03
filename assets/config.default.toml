@@ -40,6 +40,17 @@ history_percent = 25
 [context.windows]
 # "deepseek-chat" = 64000
 
+# --- Failover ----------------------------------------------------------------
+# When the provider serving a role has trouble of its own (rate limit, server
+# error, network, timeout), try the next one listed here. Off by default.
+# It only moves to a DIFFERENT provider that you list, never retries another
+# account of the same one to dodge its limits, and never on a bad key or a bad
+# request. Global config only: a project's .corewave.toml cannot set it.
+[failover]
+enabled = false
+# [failover.chains]
+# coder = [{ provider = "openai", model = "gpt-4o" }]
+
 # --- Providers ---------------------------------------------------------------
 
 [providers.anthropic]

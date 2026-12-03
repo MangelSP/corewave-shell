@@ -144,6 +144,16 @@ pub(crate) fn describe(event: &Event, model: &str) -> String {
             let state = if *success { "done" } else { "failed" };
             format!("[task {id}] {state}")
         }
+        Event::FailedOver {
+            id,
+            role,
+            from,
+            to,
+            reason,
+        } => {
+            let reason: String = reason.chars().take(120).collect();
+            format!("[task {id}] {role}: {from} had trouble ({reason}); {to} took over")
+        }
         Event::Validating => format!("[review] {model} is validating..."),
         Event::Revising { tasks } => format!("[review] sending {tasks} task(s) back"),
     }

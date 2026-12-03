@@ -189,6 +189,21 @@ pub enum ProviderError {
     Timeout { provider: ProviderId, seconds: u64 },
 }
 
+impl ProviderError {
+    /// True for trouble that is about the provider right now (rate limit,
+    /// server error, network, timeout), where asking another provider is
+    /// reasonable. False for a bad key, a bad request, a missing setting, or
+    /// an answer the tool gave but could not be used: a different provider
+    /// would not fix those, and hiding them would hide a real problem.
+    pub fn is_failover_worthy(&self) -> bool {
+        match self {
+            Self::Api { status, .. } => matches!(status, 408 | 429) || *status >= 500,
+            Self::Transport { .. } | Self::Timeout { .. } => true,
+            _ => false,
+        }
+    }
+}
+
 #[async_trait]
 pub trait Provider: Send + Sync + Debug {
     fn id(&self) -> ProviderId;
@@ -269,6 +284,33 @@ mod tests {
             error,
             ProviderError::Disabled(ProviderId::Deepseek)
         ));
+    }
+
+    #[test]
+    fn only_trouble_with_the_provider_itself_is_worth_failing_over() {
+        let api = |status| ProviderError::Api {
+            provider: ProviderId::Openai,
+            status,
+            body: String::new(),
+        };
+        for status in [408, 429, 500, 502, 503, 529] {
+            assert!(api(status).is_failover_worthy(), "{status}");
+        }
+        for status in [400, 401, 403, 404, 422] {
+            assert!(!api(status).is_failover_worthy(), "{status}");
+        }
+        let timeout = ProviderError::Timeout {
+            provider: ProviderId::Ollama,
+            seconds: 1,
+        };
+        assert!(timeout.is_failover_worthy());
+        assert!(!ProviderError::MissingApiKey(ProviderId::Openai).is_failover_worthy());
+        assert!(!ProviderError::Disabled(ProviderId::Openai).is_failover_worthy());
+        let bad = ProviderError::BadResponse {
+            provider: ProviderId::Openai,
+            detail: String::new(),
+        };
+        assert!(!bad.is_failover_worthy());
     }
 
     #[test]
