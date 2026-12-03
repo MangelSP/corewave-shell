@@ -33,7 +33,10 @@ use crate::config::store::{self, Loaded, UiUpdate};
 use crate::config::{Config, ConfigError, ModelProfile, ProviderId, Role, RoleAssignment};
 use crate::providers::{self, Completion, CompletionRequest, Provider, ProviderError};
 
-pub use usage::{ProviderUsage, format_usd, is_subscription_provider};
+pub use usage::{
+    ProviderUsage, format_compact_tokens, format_live_cost, format_usd, is_subscription_provider,
+    summarize,
+};
 
 use locks::WorkspaceLocks;
 use usage::UsageTracker;

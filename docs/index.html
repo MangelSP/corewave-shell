@@ -1,0 +1,406 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>corewave-shell (cwsh) — Multi-AI Terminal Orchestrator</title>
+  <meta
+    name="description"
+    content="An interactive terminal shell written in Rust that orchestrates multiple AIs, protects subscription quotas, and tracks live token usage and USD cost."
+  />
+  <link rel="icon" type="image/png" sizes="32x32" href="assets/favicon-32.png" />
+  <link rel="icon" type="image/svg+xml" href="assets/icon-8bit.svg" />
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link
+    href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;700&family=Silkscreen:wght@400;700&family=Space+Grotesk:wght@400;500;600;700&display=swap"
+    rel="stylesheet"
+  />
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <a class="skip-link" href="#main">Skip to content</a>
+
+  <header class="site-header">
+    <div class="container header-inner">
+      <a class="brand" href="#top" aria-label="corewave-shell home">
+        <img class="pixel-art brand-icon" src="assets/icon-8bit.svg" alt="" width="32" height="32" />
+        <span class="brand-text">
+          <span class="pixel-label">COREWAVE</span>
+          <span class="brand-sep">//</span>
+          <code>cwsh</code>
+        </span>
+      </a>
+      <nav class="nav-links" aria-label="Primary">
+        <a href="#orchestration">Orchestration</a>
+        <a href="#features">Features</a>
+        <a href="#install">Install</a>
+        <a href="#contribute">Contribute</a>
+        <a
+          class="nav-github"
+          href="https://github.com/MangelSP/corewave-shell"
+          target="_blank"
+          rel="noopener noreferrer"
+        >GitHub</a>
+      </nav>
+    </div>
+  </header>
+
+  <main id="main">
+    <section id="top" class="hero">
+      <div class="container hero-grid">
+        <div class="hero-copy">
+          <p class="eyebrow pixel-label">RUST EDITION 2024 · UNSAFE_CODE = FORBID</p>
+          <h1>One Rust shell to orchestrate every AI — without burning your subscription.</h1>
+          <p class="lead">
+            <strong>cwsh</strong> lets Claude Opus (via API or your existing Claude Code login) plan,
+            split, and validate work across hot-swappable subagents — DeepSeek, OpenAI, Gemini,
+            Junie, Antigravity, and local Ollama — with live token usage, USD cost tracking,
+            and strict permission boundaries.
+          </p>
+
+          <div class="hero-actions">
+            <a class="btn btn-primary" href="#install">Install cwsh</a>
+            <a
+              class="btn btn-secondary"
+              href="https://github.com/MangelSP/corewave-shell"
+              target="_blank"
+              rel="noopener noreferrer"
+            >View on GitHub</a>
+          </div>
+
+          <div class="quick-snippet" aria-label="Quick install command">
+            <code>git clone https://github.com/MangelSP/corewave-shell.git && cd corewave-shell && cargo install --path .</code>
+            <button
+              class="copy-btn"
+              type="button"
+              data-copy="git clone https://github.com/MangelSP/corewave-shell.git && cd corewave-shell && cargo install --path ."
+              aria-label="Copy install command"
+            >Copy</button>
+          </div>
+        </div>
+
+        <div class="hero-demo">
+          <div class="demo-controls">
+            <div class="theme-pills" role="group" aria-label="Preview cwsh built-in themes">
+              <button class="theme-pill is-active" type="button" data-theme="corewave-dark">corewave-dark</button>
+              <button class="theme-pill" type="button" data-theme="gentle">gentle</button>
+              <button class="theme-pill" type="button" data-theme="gentle-neon">gentle-neon</button>
+              <button class="theme-pill" type="button" data-theme="rose-cute">rose-cute</button>
+              <button class="theme-pill" type="button" data-theme="gentle-sexy">gentle-sexy</button>
+              <button class="theme-pill" type="button" data-theme="minimal-mono">minimal-mono</button>
+            </div>
+            <div class="demo-actions">
+              <button class="mini-btn" id="toggle-palette-btn" type="button">Ctrl+P Palette</button>
+              <button class="mini-btn" id="replay-run-btn" type="button">Replay run</button>
+            </div>
+          </div>
+
+          <div class="tui-window" id="tui-window" data-theme="corewave-dark" aria-label="Interactive cwsh terminal preview">
+            <div class="tui-header">
+              <div class="tui-title">
+                <span class="tui-title-name">cwsh 0.1.0</span>
+                <span class="tui-path">~/repos/corewave-shell</span>
+              </div>
+              <div class="tui-roles">
+                <span class="role-dot is-ok">● opus <small>claude_code</small></span>
+                <span class="role-dot is-ok">● coder <small>deepseek</small></span>
+                <span class="role-dot is-ok">● qa <small>openai</small></span>
+                <span class="role-dot is-dim">● local <small>ollama</small></span>
+              </div>
+            </div>
+
+            <div class="tui-body">
+              <div class="tui-chat">
+                <div class="tui-transcript" id="tui-transcript" aria-live="polite"></div>
+                <div class="tui-input-box">
+                  <span class="tui-box-label">goal</span>
+                  <span class="tui-prompt-text" id="tui-prompt-text">add live usage and cost tracking to status bar</span>
+                </div>
+              </div>
+
+              <aside class="tui-rail" aria-label="Live activity and usage rail">
+                <div class="tui-rail-title">Activity</div>
+                <div class="tui-phase" id="tui-phase">⠋ Planning with claude-opus-5-5...</div>
+                <ul class="tui-tasks" id="tui-tasks"></ul>
+                <div class="tui-usage-block">
+                  <div class="tui-usage-heading">── Usage (live) ──</div>
+                  <div class="tui-usage-meta" id="tui-usage-meta">Calls: 0 · Tok: 0 in / 0 out</div>
+                  <div class="tui-usage-cost" id="tui-usage-cost">Cost: $0.0000</div>
+                  <ul class="tui-usage-providers" id="tui-usage-providers"></ul>
+                </div>
+              </aside>
+            </div>
+
+            <div class="tui-status">
+              <span class="tui-status-left" id="tui-status-left">Enter send · Ctrl+P palette · Alt+G changes</span>
+              <span class="tui-status-right">
+                <span>MODE:auto</span>
+                <span>PERM:ask</span>
+                <span class="tui-live-pill" id="tui-live-pill">tok:0 $0.0000</span>
+                <span class="tui-ctx-gauge" id="tui-ctx-gauge">ctx [░░░░░░░░] 0%</span>
+              </span>
+            </div>
+
+            <div class="tui-palette-modal" id="tui-palette-modal" hidden role="dialog" aria-label="Command Palette preview">
+              <div class="palette-head">Command Palette — fuzzy filter</div>
+              <input
+                class="palette-input"
+                id="palette-filter"
+                type="text"
+                placeholder="Type to filter (e.g. theme, cost, changes, profile)..."
+                aria-label="Filter commands"
+              />
+              <ul class="palette-list" id="palette-list"></ul>
+              <div class="palette-foot">Up/Down choose · Enter run · Esc close</div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section id="orchestration" class="section">
+      <div class="container">
+        <div class="section-head">
+          <p class="eyebrow pixel-label">ARCHITECTURE</p>
+          <h2>Quota-safe multi-AI orchestration</h2>
+          <p class="section-sub">
+            Keep your reasoning model focused on planning and validation while specialized workers
+            handle coding, architecture, Blender scripting, QA, and local background tasks.
+          </p>
+        </div>
+
+        <div class="orch-layout">
+          <div class="orch-node orch-master">
+            <span class="badge">ORCHESTRATOR</span>
+            <h3>Claude Opus / Claude Code</h3>
+            <p>Plans up to 12 tasks, validates outputs, and enforces workspace capability routing.</p>
+            <code class="rule-pill">allow_fallback = false (default)</code>
+          </div>
+
+          <div class="orch-arrow" aria-hidden="true">→ delegates →</div>
+
+          <div class="orch-roles">
+            <div class="role-card">
+              <strong>coder</strong>
+              <span>DeepSeek · <code>deepseek-chat</code></span>
+            </div>
+            <div class="role-card">
+              <strong>architect</strong>
+              <span>DeepSeek · <code>deepseek-reasoner</code></span>
+            </div>
+            <div class="role-card">
+              <strong>blender_script</strong>
+              <span>JetBrains Junie CLI</span>
+            </div>
+            <div class="role-card">
+              <strong>qa_tester</strong>
+              <span>OpenAI · <code>gpt-4o</code></span>
+            </div>
+            <div class="role-card">
+              <strong>local_bg</strong>
+              <span>Ollama · <code>qwen2.5-coder</code></span>
+            </div>
+          </div>
+        </div>
+
+        <div class="guardrails">
+          <div class="guard-item">
+            <strong>Workspace Locks</strong>
+            <span>CLI agents (Junie &amp; Antigravity) acquire per-directory locks and run with isolated env vars.</span>
+          </div>
+          <div class="guard-item">
+            <strong>Untrusted Output Isolation</strong>
+            <span>Subagent results return wrapped in <code>&lt;result&gt;</code> tags so poisoned files never steer the planner.</span>
+          </div>
+          <div class="guard-item">
+            <strong>Project Boundary</strong>
+            <span><code>.corewave.toml</code> can only override <code>[roles.*]</code> — never API keys, URLs, UI, or permissions.</span>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section id="features" class="section section-alt">
+      <div class="container">
+        <div class="section-head">
+          <p class="eyebrow pixel-label">WORKSPACE EXPERIENCE</p>
+          <h2>Everything inside the shell</h2>
+        </div>
+
+        <div class="feature-grid">
+          <article class="feature-card">
+            <span class="cmd-tag">/theme</span>
+            <h3>Theme Engine &amp; 6 Presets</h3>
+            <p>
+              Zero hardcoded terminal colors. Switch live between <code>corewave-dark</code>,
+              <code>gentle</code>, <code>gentle-neon</code>, <code>rose-cute</code>,
+              <code>gentle-sexy</code>, and <code>minimal-mono</code>, plus surface, card border, and density.
+            </p>
+          </article>
+
+          <article class="feature-card">
+            <span class="cmd-tag">Ctrl+P · /palette</span>
+            <h3>Fuzzy Command Palette</h3>
+            <p>
+              Grouped command catalog with instant fuzzy scoring so you never have to memorize
+              every slash command or flag.
+            </p>
+          </article>
+
+          <article class="feature-card">
+            <span class="cmd-tag">/profile</span>
+            <h3>Named Model Profiles</h3>
+            <p>
+              Save your current orchestrator and role bundle with <code>/profile save fast</code>
+              and hot-swap the entire team in one command.
+            </p>
+          </article>
+
+          <article class="feature-card">
+            <span class="cmd-tag">Alt+G · /changes</span>
+            <h3>Live Activity Rail &amp; Git Viewer</h3>
+            <p>
+              Watch parallel tasks tick in the right-hand rail on wide terminals (&ge; 100 cols),
+              and inspect repository status and diffs in a lazy two-pane modal.
+            </p>
+          </article>
+
+          <article class="feature-card">
+            <span class="cmd-tag">/cost · Live</span>
+            <h3>Live Usage, Cost &amp; ctx Gauge</h3>
+            <p>
+              Real-time token and USD / <code>(sub)</code> counters in both the status bar and
+              Activity rail, paired with a colored <code>ctx [████░░░░] %</code> context budget bar.
+            </p>
+          </article>
+
+          <article class="feature-card">
+            <span class="cmd-tag">/mode · /attach</span>
+            <h3>Modes, Jev &amp; Media Bridge</h3>
+            <p>
+              Separate interaction modes (<code>chat</code>, <code>research</code>, <code>plan</code>,
+              <code>execute</code>, <code>auto</code>) from permissions, route intent via TypeSafe AI Jev,
+              and attach docs, images, or folders safely.
+            </p>
+          </article>
+        </div>
+      </div>
+    </section>
+
+    <section id="install" class="section">
+      <div class="container">
+        <div class="section-head">
+          <p class="eyebrow pixel-label">INSTALLER</p>
+          <h2>Build and install in 60 seconds</h2>
+          <p class="section-sub">
+            Requires Rust <strong>1.88+</strong> and a C compiler (on macOS, Xcode Command Line Tools are enough).
+          </p>
+        </div>
+
+        <div class="install-steps">
+          <div class="code-card">
+            <div class="code-head">
+              <span>1. Clone &amp; install <code>cwsh</code></span>
+              <button
+                class="copy-btn"
+                type="button"
+                data-copy="git clone https://github.com/MangelSP/corewave-shell.git&#10;cd corewave-shell&#10;cargo install --path ."
+              >Copy</button>
+            </div>
+            <pre><code>git clone https://github.com/MangelSP/corewave-shell.git
+cd corewave-shell
+cargo install --path .</code></pre>
+          </div>
+
+          <div class="code-card">
+            <div class="code-head">
+              <span>2. Configure your providers</span>
+              <div class="tab-group" role="tablist" aria-label="Setup method">
+                <button class="tab-btn is-active" type="button" role="tab" aria-selected="true" data-tab="no-key">No API key (local CLIs)</button>
+                <button class="tab-btn" type="button" role="tab" aria-selected="false" data-tab="api-key">API keys</button>
+              </div>
+            </div>
+
+            <div class="tab-panel" id="tab-no-key" role="tabpanel">
+              <pre><code># Auto-detect claude, junie, agy (Antigravity), and ollama on PATH
+cwsh detect
+cwsh detect --apply
+cwsh</code></pre>
+            </div>
+
+            <div class="tab-panel" id="tab-api-key" role="tabpanel" hidden>
+              <pre><code># Write ~/.config/corewave-shell/config.toml (0600 permissions)
+cwsh config init
+cwsh config check
+# Launch and run /login inside the shell
+cwsh</code></pre>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section id="contribute" class="section section-alt">
+      <div class="container">
+        <div class="section-head">
+          <p class="eyebrow pixel-label">OPEN SOURCE</p>
+          <h2>Contribute to corewave-shell</h2>
+          <p class="section-sub">
+            MIT-licensed, strictly safe Rust (<code>#![forbid(unsafe_code)]</code>), and documented roadmap.
+          </p>
+        </div>
+
+        <div class="contrib-grid">
+          <div class="contrib-card">
+            <h3>Before opening a PR</h3>
+            <pre><code>cargo test
+cargo clippy --all-targets -- -D warnings
+cargo fmt --check</code></pre>
+            <p>
+              Use Conventional Commits (<code>feat:</code>, <code>fix:</code>, <code>docs:</code>) and
+              keep changes focused. See <code>CONTRIBUTING.md</code> for details.
+            </p>
+            <div class="contrib-links">
+              <a
+                class="btn btn-secondary"
+                href="https://github.com/MangelSP/corewave-shell/blob/main/CONTRIBUTING.md"
+                target="_blank"
+                rel="noopener noreferrer"
+              >Read CONTRIBUTING.md</a>
+              <a
+                class="btn btn-secondary"
+                href="https://github.com/MangelSP/corewave-shell/issues"
+                target="_blank"
+                rel="noopener noreferrer"
+              >Open Issues</a>
+            </div>
+          </div>
+
+          <div class="contrib-card">
+            <h3>Upcoming Roadmap (Phases 6–9)</h3>
+            <ul class="roadmap-list">
+              <li><span class="pixel-tag">Phase 6</span> Isolated worker execution via Git worktrees</li>
+              <li><span class="pixel-tag">Phase 7</span> File-first persistent memory (<code>.cwsh/STATE.md</code>)</li>
+              <li><span class="pixel-tag">Phase 8</span> Agent task manager</li>
+              <li><span class="pixel-tag">Phase 9</span> Lazy MCP client &amp; on-demand skills</li>
+            </ul>
+          </div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer class="site-footer">
+    <div class="container footer-inner">
+      <img class="pixel-art footer-logo" src="assets/logo-8bit.svg" alt="corewave-shell 8-bit logo" height="32" />
+      <p class="footer-meta">
+        MIT License · <code>#![forbid(unsafe_code)]</code> ·
+        <a href="https://github.com/MangelSP/corewave-shell" target="_blank" rel="noopener noreferrer">MangelSP/corewave-shell</a>
+      </p>
+    </div>
+  </footer>
+
+  <script src="app.js"></script>
+</body>
+</html>
