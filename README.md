@@ -5,10 +5,11 @@ manages local resources and protects your subscription quotas.
 
 The binary is called **`cwsh`**.
 
-> **Status: Phases 1-5, Feature 5.2 (Universal Context & Media Bridge), and Feature 5.3 (Interaction Modes & Permission Control) done.**
+> **Status: Phases 1-5, Feature 5.2 (Universal Context & Media Bridge), Feature 5.3 (Interaction Modes & Permission Control), and Feature 5.4 (CoreWave Workspace Experience) done.**
 > Configuration, providers (API + Claude Code + Junie + Antigravity + TypeSafe AI Jev),
-> role hot-swapping, `/model` picker, interaction & permission modes, media/context
-> bridge (`/attach`, `/media setup`), skills and mods loaders all work today.
+> role hot-swapping, `/model` picker, model profiles, theme engine, command palette,
+> live activity rail, Git changes viewer, cost USD tracking, interaction & permission
+> modes, media/context bridge (`/attach`, `/media setup`), skills and mods loaders all work today.
 > Not built yet: an MCP client (see `/mcp`) and Phases 6-9 on the roadmap below.
 
 ## Core idea
@@ -159,12 +160,18 @@ when its provider cannot run). Start with `/login` if nothing is connected yet.
 | `/` then `Tab`         | Complete a command (`Up`/`Down` choose)               |
 | `Up` / `Down`          | Earlier lines you sent                                |
 | `PgUp` / `PgDn`, `Esc` | Scroll the conversation / jump back to the bottom     |
+| `Ctrl+P`               | Open the fuzzy Command Palette                        |
+| `Alt+G`                | Open the lazy Git Changes viewer                      |
 | `Ctrl+C`               | Cancel the running goal; clear the input; quit (twice)|
 | `Ctrl+D`               | Quit from an empty input                              |
 
 | Command                                     | Description                                              |
 | ------------------------------------------- | -------------------------------------------------------- |
 | `/help`                                     | List commands and shortcuts                              |
+| `/palette`                                  | Open the grouped fuzzy Command Palette (same as `Ctrl+P`) |
+| `/theme [list\|<name>\|surface\|card\|density\|rail ...]` | Switch theme preset, surface, card style, density, or activity rail |
+| `/profile [list\|use\|save\|delete]`        | Manage and switch named model profiles                   |
+| `/changes`                                  | Open the two-pane Git status and diff viewer (same as `Alt+G`) |
 | `/login`                                    | Connect a provider: paste a key, or name the env var that holds it |
 | `/config`, `/config show`, `/config path`   | Where the config lives and its warnings / the config with keys masked |
 | `/config edit`                              | Edit `config.toml` in an embedded editor                 |
@@ -173,7 +180,7 @@ when its provider cannot run). Start with `/login` if nothing is connected yet.
 | `/model list`, `/model [provider] <name>`   | Show every role's model / set the orchestrator's (and its provider) by name |
 | `/swap <role> <provider> <model>`           | Hot-swap a role's subagent and save it                   |
 | `/clear`, `/compact`                        | Forget the conversation / have Opus summarize it         |
-| `/context`, `/cost`                         | Conversation sent along with each goal / calls and tokens per provider |
+| `/context`, `/cost`                         | Conversation sent along with each goal / calls, tokens, and USD or `(sub)` cost per provider |
 | `/skills`, `/skills run <name> [args]`      | List skills / run one as a goal                          |
 | `/mods`, `/mods toggle <name>`              | List mods / switch one on or off (saved)                 |
 | `/mcp`                                      | List the MCP servers in your config (no client yet, so nothing is started) |
@@ -228,6 +235,15 @@ Things worth knowing:
   A call already in flight finishes on the provider it started with.
 - **Cancelling** (`Ctrl+C`) stops waiting for the goal and drops its in-flight
   calls; tokens already spent still show in `/cost`.
+
+## Workspace experience (Feature 5.4)
+
+- **Theme Engine (`[ui]`, `/theme`):** 6 built-in presets (`corewave-dark`, `gentle`, `gentle-neon`, `rose-cute`, `gentle-sexy`, `minimal-mono`) with `surface` (`transparent` | `tinted`), `card_style` (`rounded` | `float` | `plain`), and `density` (`comfortable` | `compact`) saved in your global config.
+- **Command Palette (`Ctrl+P` / `/palette`):** grouped fuzzy-searchable modal over slash commands.
+- **Model Profiles (`[profiles.<name>]`, `/profile`):** save, switch, and delete named orchestrator + role bundles (global config only; `.corewave.toml` remains restricted to `[roles.*]`).
+- **Visual Confirmation Modal:** keyboard-navigable (`Left`/`Right` + `Enter` or `y`/`n`) confirmation prompt for gated actions.
+- **Live Activity Rail & Git Changes (`Alt+G` / `/changes`):** right-hand task rail on terminals >= 100 columns (`ui.show_rail`), plus a lazy two-pane Git status and diff viewer with an isolated environment and path-traversal guards.
+- **Cost USD & Context Gauge:** `total_cost_usd` parsing for `claude_code`, built-in per-1M-token API-equivalent and `(sub)` pricing in `/cost`, and a colored `ctx [████░░░░] %` progress gauge in the status bar.
 
 ## Interaction modes & permissions (Feature 5.3)
 
@@ -380,8 +396,9 @@ src/
   runtime/          RuntimeManager: hot-swap, semaphores, workspace locks,
                     built-in model catalog
   orchestrator/     Claude Opus planning, role capability routing, validation
-  shell/            ratatui TUI: app state (no I/O), ui, runner, slash
-                    commands, /login wizard, /model picker, config editor
+  shell/            ratatui TUI: app state (no I/O), theme engine, command
+                    palette, git changes viewer, activity rail, ui, runner,
+                    slash commands, /login wizard, /model picker, config editor
   discovery.rs      finds the AI tools installed on this machine (`detect`)
   extension.rs      shared reader for skills and mods (frontmatter, limits)
   skills/, mods/    `/skills` prompt templates, `/mods` standing instructions
@@ -396,10 +413,11 @@ src/
 5. **Phase 5:** local AI tools (`claude_code`, `junie`, `antigravity`), per-model context budget, failover, `/model` picker, role capability awareness. *(done)*
 6. **Feature 5.2:** Universal Context & Media Bridge (`/attach`, `/attachments`, `/media setup`). *(done)*
 7. **Feature 5.3:** Interaction Modes & Permission Control + TypeSafe AI Jev (`[system_one]`). *(done)*
-8. **Phase 6:** isolated worker execution (git worktrees).
-9. **Phase 7:** file-first persistent memory (`.cwsh/STATE.md`).
-10. **Phase 8:** agent task manager.
-11. **Phase 9:** lazy MCP client & on-demand skills.
+8. **Feature 5.4:** CoreWave Workspace Experience (`/theme`, `Ctrl+P` Command Palette, `/profile`, visual confirmation modal, live activity rail, `/changes` / `Alt+G`, cost USD & `ctx` gauge). *(done)*
+9. **Phase 6:** isolated worker execution (git worktrees).
+10. **Phase 7:** file-first persistent memory (`.cwsh/STATE.md`).
+11. **Phase 8:** agent task manager.
+12. **Phase 9:** lazy MCP client & on-demand skills.
 
 ## Contributing
 
