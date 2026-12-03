@@ -180,6 +180,17 @@ model = "gpt-4o"
 provider = "ollama"
 model = "qwen2.5-coder"
 
+# --- Model Profiles (switchable with `/profile use <name>`) ------------------
+# Save the current orchestrator + roles as a named profile with `/profile save <name>`.
+# [profiles.fast]
+# description = "Low-latency local/API mix"
+# [profiles.fast.orchestrator]
+# provider = "claude_code"
+# model = "claude-sonnet-4-6"
+# [profiles.fast.roles.coder]
+# provider = "deepseek"
+# model = "deepseek-chat"
+
 # --- Extensions --------------------------------------------------------------
 
 # Skills are prompt templates: ~/.config/corewave-shell/skills/<name>/SKILL.md

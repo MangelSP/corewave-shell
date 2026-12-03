@@ -1541,3 +1541,98 @@ fn compact_density_omits_blank_separator_between_turns() {
     );
     assert!(out_compact.contains("❯ one\n◆ two"), "{out_compact}");
 }
+
+// --- Feature 5.4-B: Command Palette, Model Profiles & Confirm Modal --------
+
+#[test]
+fn ctrl_p_opens_palette_filters_and_runs_command() {
+    let mut app = app();
+    press(&mut app, ctrl('p'));
+    assert!(matches!(app.mode, Mode::Palette(_)));
+
+    let rendered = screen(&mut app, 100, 24);
+    assert!(rendered.contains("Command Palette"), "{rendered}");
+
+    write(&mut app, "gentle-sexy");
+    let effects = press(&mut app, key(KeyCode::Enter));
+    assert!(matches!(app.mode, Mode::Chat));
+    assert_eq!(app.config.ui.theme, "gentle-sexy");
+    assert_eq!(
+        effects,
+        vec![Effect::SetUi(crate::config::store::UiUpdate {
+            theme: Some("gentle-sexy".into()),
+            ..Default::default()
+        })]
+    );
+}
+
+#[test]
+fn profile_slash_commands_emit_expected_effects() {
+    let mut app = app();
+
+    let list = send(&mut app, "/profile");
+    assert!(list.is_empty());
+    assert!(last(&app).text.contains("No saved profiles"));
+
+    assert_eq!(
+        send(&mut app, "/profile save fast"),
+        vec![Effect::SaveProfile("fast".into())]
+    );
+    assert_eq!(
+        send(&mut app, "/profile use fast"),
+        vec![Effect::ApplyProfile("fast".into())]
+    );
+    assert_eq!(
+        send(&mut app, "/profile delete fast"),
+        vec![Effect::DeleteProfile("fast".into())]
+    );
+}
+
+#[test]
+fn confirm_modal_renders_and_supports_arrow_toggle_and_esc() {
+    let mut app = app();
+    send(&mut app, "/auto");
+    send(&mut app, "Implementa algo");
+    app.update(Msg::Classified {
+        label: "Implementa algo".into(),
+        prompt: "Implementa algo".into(),
+        outcome: IntentOutcome::Resolved {
+            mode: InteractionMode::Execute,
+            high_risk: false,
+            via_jev: false,
+        },
+    });
+    assert!(matches!(app.mode, Mode::Confirm(_)));
+
+    let rendered = screen(&mut app, 80, 20);
+    assert!(rendered.contains("Confirmation required"), "{rendered}");
+    assert!(rendered.contains("Allow once"), "{rendered}");
+    assert!(rendered.contains("Cancel"), "{rendered}");
+
+    // Toggle from Cancel (default) to Allow once and press Enter.
+    press(&mut app, key(KeyCode::Left));
+    let effects = press(&mut app, key(KeyCode::Enter));
+    assert!(matches!(app.mode, Mode::Chat));
+    assert_eq!(
+        effects,
+        vec![Effect::RunGoal {
+            prompt: "Implementa algo".into(),
+            mode: InteractionMode::Execute,
+            allow_workspace_write: true,
+        }]
+    );
+}
+
+#[test]
+fn gentle_theme_renders_authentic_rgb_palette() {
+    let mut app = app();
+    send(&mut app, "/theme gentle");
+    send(&mut app, "/theme surface tinted");
+
+    let mut term = terminal(100, 24);
+    term.draw(|frame| ui::draw(frame, &mut app)).unwrap();
+    let buffer = term.backend().buffer();
+
+    assert_eq!(buffer[(0, 0)].bg, Color::Rgb(127, 180, 202));
+    assert_eq!(buffer[(99, 23)].bg, Color::Rgb(6, 8, 15));
+}

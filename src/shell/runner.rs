@@ -237,6 +237,43 @@ impl Runner {
                     send_snapshot(&runtime, &sender).await;
                 });
             }
+            Effect::ApplyProfile(name) => {
+                tokio::spawn(async move {
+                    match runtime.apply_profile(&name).await {
+                        Ok(count) => send(
+                            &sender,
+                            Msg::Info(format!(
+                                "Profile `{name}` applied ({count} assignment(s) updated)."
+                            )),
+                        ),
+                        Err(error) => send(&sender, Msg::Failure(error.to_string())),
+                    }
+                    send_snapshot(&runtime, &sender).await;
+                });
+            }
+            Effect::SaveProfile(name) => {
+                tokio::spawn(async move {
+                    match runtime.save_profile(&name, None).await {
+                        Ok(()) => send(
+                            &sender,
+                            Msg::Info(format!(
+                                "Profile `{name}` saved from current orchestrator and roles."
+                            )),
+                        ),
+                        Err(error) => send(&sender, Msg::Failure(error.to_string())),
+                    }
+                    send_snapshot(&runtime, &sender).await;
+                });
+            }
+            Effect::DeleteProfile(name) => {
+                tokio::spawn(async move {
+                    match runtime.delete_profile(&name).await {
+                        Ok(()) => send(&sender, Msg::Info(format!("Profile `{name}` deleted."))),
+                        Err(error) => send(&sender, Msg::Failure(error.to_string())),
+                    }
+                    send_snapshot(&runtime, &sender).await;
+                });
+            }
         }
     }
 }

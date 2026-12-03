@@ -758,3 +758,70 @@ fn a_project_file_cannot_set_ui() {
     let err = store::load(&dir.path().join("missing.toml"), dir.path()).unwrap_err();
     assert!(matches!(err, ConfigError::Parse { .. }), "{err}");
 }
+
+#[test]
+fn profiles_round_trip_save_apply_and_delete() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.toml");
+    store::init(&path, true).unwrap();
+
+    let mut roles = std::collections::BTreeMap::new();
+    roles.insert(
+        Role::Coder,
+        RoleAssignment::new(ProviderId::Openai, "gpt-4o"),
+    );
+    let profile = ModelProfile {
+        description: Some("Fast profile".into()),
+        orchestrator: Some(RoleAssignment::new(
+            ProviderId::ClaudeCode,
+            "claude-sonnet-4-6",
+        )),
+        roles,
+    };
+
+    store::save_profile(&path, "fast", &profile).unwrap();
+    let loaded = store::load(&path, dir.path()).unwrap().config;
+    assert_eq!(loaded.profiles.get("fast"), Some(&profile));
+
+    store::apply_profile(&path, &profile).unwrap();
+    let applied = store::load(&path, dir.path()).unwrap().config;
+    assert_eq!(applied.orchestrator.provider, ProviderId::ClaudeCode);
+    assert_eq!(applied.orchestrator.model, "claude-sonnet-4-6");
+    assert_eq!(
+        applied.roles[&Role::Coder],
+        RoleAssignment::new(ProviderId::Openai, "gpt-4o")
+    );
+
+    store::delete_profile(&path, "fast").unwrap();
+    let after_delete = store::load(&path, dir.path()).unwrap().config;
+    assert!(!after_delete.profiles.contains_key("fast"));
+}
+
+#[test]
+fn invalid_profile_name_or_quota_is_rejected() {
+    let bad_name = parse_config("[profiles.BadName]\ndescription = \"x\"\n", None)
+        .unwrap_err()
+        .to_string();
+    assert!(bad_name.contains("profiles.BadName"), "{bad_name}");
+
+    let bad_quota = parse_config(
+        "[profiles.leak.roles.coder]\nprovider = \"claude_code\"\nmodel = \"default\"\n",
+        None,
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(bad_quota.contains("allow_fallback"), "{bad_quota}");
+}
+
+#[test]
+fn a_project_file_cannot_set_profiles() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join(paths::PROJECT_FILE),
+        "[profiles.fast]\ndescription = \"nope\"\n",
+    )
+    .unwrap();
+
+    let err = store::load(&dir.path().join("missing.toml"), dir.path()).unwrap_err();
+    assert!(matches!(err, ConfigError::Parse { .. }), "{err}");
+}

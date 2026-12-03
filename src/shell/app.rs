@@ -16,10 +16,11 @@ use ratatui_textarea::TextArea;
 use super::conversation::Conversation;
 use super::editor::{self, ConfigEditor};
 use super::login::{self, LoginWizard, Submission};
+use super::palette::{CommandPalette, PaletteAction};
 use super::picker::{self, ModelPicker, Target};
 use super::slash::{
     self, AttachTarget, AttachmentsAction, Command, CommandInfo, ConfigAction, DetectAction,
-    ModsAction, PermissionsAction, SkillsAction, ThemeAction,
+    ModsAction, PermissionsAction, ProfileAction, SkillsAction, ThemeAction,
 };
 use super::theme::{self, Theme};
 use super::views;
@@ -105,6 +106,17 @@ pub enum Mode {
     Login(Box<LoginWizard>),
     ModelPicker(Box<ModelPicker>),
     Editor(Box<ConfigEditor>),
+    Palette(Box<CommandPalette>),
+    Confirm(Box<ConfirmModal>),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConfirmModal {
+    pub label: String,
+    pub prompt: String,
+    pub mode: InteractionMode,
+    pub reason: String,
+    pub allow_selected: bool,
 }
 
 pub struct Busy {
@@ -182,6 +194,9 @@ pub enum Effect {
     Attachments(AttachmentsAction),
     MediaSetup,
     SetUi(UiUpdate),
+    ApplyProfile(String),
+    SaveProfile(String),
+    DeleteProfile(String),
 }
 
 /// How much of the findings `Effect::Detect` reports, and whether it acts.
@@ -191,13 +206,6 @@ pub enum DetectMode {
     Hint,
     Show,
     Apply,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct PendingExecution {
-    label: String,
-    prompt: String,
-    mode: InteractionMode,
 }
 
 pub struct App {
@@ -225,7 +233,6 @@ pub struct App {
     quit_armed: bool,
     /// The goal being worked on, saved to the conversation when it finishes.
     pending_goal: Option<String>,
-    pending_confirmation: Option<PendingExecution>,
 }
 
 impl App {
@@ -255,7 +262,6 @@ impl App {
             history_draft: String::new(),
             quit_armed: false,
             pending_goal: None,
-            pending_confirmation: None,
         }
     }
 
@@ -395,6 +401,7 @@ impl App {
             Mode::Login(wizard) => wizard.paste(text),
             Mode::ModelPicker(picker) => picker.paste(text),
             Mode::Editor(editor) => editor.paste(text),
+            Mode::Palette(_) | Mode::Confirm(_) => {}
         }
     }
 
@@ -426,6 +433,69 @@ impl App {
                     Vec::new()
                 }
             },
+            Mode::Palette(palette) => match palette.handle_key(key) {
+                PaletteAction::Continue => Vec::new(),
+                PaletteAction::Close => {
+                    self.mode = Mode::Chat;
+                    Vec::new()
+                }
+                PaletteAction::Run(cmd) => {
+                    self.mode = Mode::Chat;
+                    self.submit_line(cmd)
+                }
+            },
+            Mode::Confirm(_) => self.confirm_key(key),
+        }
+    }
+
+    fn confirm_key(&mut self, key: KeyEvent) -> Vec<Effect> {
+        let Mode::Confirm(modal) = &mut self.mode else {
+            return Vec::new();
+        };
+        if is_ctrl(&key, 'c') || key.code == KeyCode::Esc {
+            self.mode = Mode::Chat;
+            self.push(Entry::system("Action cancelled."));
+            return Vec::new();
+        }
+        match key.code {
+            KeyCode::Left
+            | KeyCode::Right
+            | KeyCode::Up
+            | KeyCode::Down
+            | KeyCode::Tab
+            | KeyCode::BackTab => {
+                modal.allow_selected = !modal.allow_selected;
+                Vec::new()
+            }
+            KeyCode::Char('y' | 'Y') => {
+                modal.allow_selected = true;
+                Vec::new()
+            }
+            KeyCode::Char('n' | 'N') => {
+                modal.allow_selected = false;
+                Vec::new()
+            }
+            KeyCode::Enter => {
+                let Mode::Confirm(modal) = std::mem::replace(&mut self.mode, Mode::Chat) else {
+                    return Vec::new();
+                };
+                if modal.allow_selected {
+                    self.pending_goal = Some(modal.label);
+                    self.busy = Some(Busy {
+                        label: "Starting...".to_owned(),
+                        since: Instant::now(),
+                    });
+                    vec![Effect::RunGoal {
+                        prompt: modal.prompt,
+                        mode: modal.mode,
+                        allow_workspace_write: true,
+                    }]
+                } else {
+                    self.push(Entry::system("Action cancelled."));
+                    Vec::new()
+                }
+            }
+            _ => Vec::new(),
         }
     }
 
@@ -504,6 +574,10 @@ impl App {
         if is_ctrl(&key, 'j') {
             self.input.insert_newline();
             self.after_edit();
+            return Vec::new();
+        }
+        if is_ctrl(&key, 'p') {
+            self.mode = Mode::Palette(Box::new(CommandPalette::new(&self.config)));
             return Vec::new();
         }
 
@@ -646,6 +720,10 @@ impl App {
         self.remember(&line);
         self.set_input("");
         self.scroll = 0;
+        self.submit_line(line)
+    }
+
+    fn submit_line(&mut self, line: String) -> Vec<Effect> {
         self.push(Entry::user(line.clone()));
 
         if line.starts_with('/') {
@@ -655,25 +733,6 @@ impl App {
                     self.push(Entry::error(error.to_string()));
                     Vec::new()
                 }
-            }
-        } else if let Some(pending) = self.pending_confirmation.take() {
-            if matches!(
-                line.to_ascii_lowercase().as_str(),
-                "y" | "yes" | "s" | "si" | "sí"
-            ) {
-                self.pending_goal = Some(pending.label);
-                self.busy = Some(Busy {
-                    label: "Starting...".to_owned(),
-                    since: Instant::now(),
-                });
-                vec![Effect::RunGoal {
-                    prompt: pending.prompt,
-                    mode: pending.mode,
-                    allow_workspace_write: true,
-                }]
-            } else {
-                self.push(Entry::system("Action cancelled."));
-                Vec::new()
             }
         } else {
             self.start_goal(line)
@@ -802,12 +861,14 @@ impl App {
                 PolicyDecision::RequireConfirmation { reason } => {
                     self.busy = None;
                     self.pending_goal = None;
-                    self.pending_confirmation = Some(PendingExecution {
+                    self.push(Entry::system(format!("{reason}\nProceed? [y/N]")));
+                    self.mode = Mode::Confirm(Box::new(ConfirmModal {
                         label,
                         prompt,
                         mode: resolved_mode,
-                    });
-                    self.push(Entry::system(format!("{reason}\nProceed? [y/N]")));
+                        reason,
+                        allow_selected: false,
+                    }));
                     return Vec::new();
                 }
                 PolicyDecision::Allow => {}
@@ -820,14 +881,16 @@ impl App {
                 PolicyDecision::RequireConfirmation { reason } => {
                     self.busy = None;
                     self.pending_goal = None;
-                    self.pending_confirmation = Some(PendingExecution {
-                        label,
-                        prompt,
-                        mode: resolved_mode,
-                    });
                     self.push(Entry::system(format!(
                         "{reason}\nProceed with workspace write access? [y/N]"
                     )));
+                    self.mode = Mode::Confirm(Box::new(ConfirmModal {
+                        label,
+                        prompt,
+                        mode: resolved_mode,
+                        reason,
+                        allow_selected: false,
+                    }));
                     return Vec::new();
                 }
                 PolicyDecision::Deny { reason } => {
@@ -990,11 +1053,15 @@ impl App {
             Command::Permissions(PermissionsAction::Reset) => {
                 self.interaction_mode = InteractionMode::Auto;
                 self.permission_mode = PermissionMode::Ask;
-                self.pending_confirmation = None;
+                if matches!(self.mode, Mode::Confirm(_)) {
+                    self.mode = Mode::Chat;
+                }
                 self.say("Reset interaction mode to `auto` and permissions to `ask`.".to_owned())
             }
             Command::Cancel => {
-                self.pending_confirmation = None;
+                if matches!(self.mode, Mode::Confirm(_)) {
+                    self.mode = Mode::Chat;
+                }
                 if self.busy.is_some() {
                     self.busy = None;
                     self.pending_goal = None;
@@ -1037,6 +1104,16 @@ impl App {
                         ..Default::default()
                     })]
                 }
+            },
+            Command::Palette => {
+                self.mode = Mode::Palette(Box::new(CommandPalette::new(&self.config)));
+                Vec::new()
+            }
+            Command::Profile(action) => match action {
+                ProfileAction::List => self.say(describe_profiles(&self.config)),
+                ProfileAction::Use(name) => vec![Effect::ApplyProfile(name)],
+                ProfileAction::Save(name) => vec![Effect::SaveProfile(name)],
+                ProfileAction::Delete(name) => vec![Effect::DeleteProfile(name)],
             },
             Command::Quit => {
                 self.should_quit = true;
@@ -1103,4 +1180,31 @@ fn new_input() -> TextArea<'static> {
 
 fn is_ctrl(key: &KeyEvent, letter: char) -> bool {
     key.code == KeyCode::Char(letter) && key.modifiers.contains(KeyModifiers::CONTROL)
+}
+
+fn describe_profiles(config: &Config) -> String {
+    if config.profiles.is_empty() {
+        return "No saved profiles yet.\nUse `/profile save <name>` to snapshot your current orchestrator and role models.".to_owned();
+    }
+    let mut out = String::from("Saved model profiles:\n");
+    for (name, profile) in &config.profiles {
+        let orch = profile
+            .orchestrator
+            .as_ref()
+            .map(|o| format!("orch={}/{}", o.provider, o.model))
+            .unwrap_or_default();
+        let desc = profile.description.as_deref().unwrap_or("");
+        out.push_str(&format!(
+            "  - {name:<14} ({} roles{}) {}\n",
+            profile.roles.len(),
+            if orch.is_empty() {
+                String::new()
+            } else {
+                format!(", {orch}")
+            },
+            desc
+        ));
+    }
+    out.push_str("\nUsage: /profile [use <name> | save <name> | delete <name>]");
+    out
 }

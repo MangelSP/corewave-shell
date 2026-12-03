@@ -226,12 +226,24 @@ pub struct RoleAssignment {
 }
 
 impl RoleAssignment {
-    fn new(provider: ProviderId, model: &str) -> Self {
+    pub fn new(provider: ProviderId, model: &str) -> Self {
         Self {
             provider,
             model: model.to_owned(),
         }
     }
+}
+
+/// Named snapshot of orchestrator + role model assignments (`[profiles.<name>]`).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ModelProfile {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub orchestrator: Option<RoleAssignment>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub roles: BTreeMap<Role, RoleAssignment>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -455,7 +467,14 @@ impl Default for PermissionsConfig {
     }
 }
 
-pub const BUILTIN_THEMES: [&str; 4] = ["corewave-dark", "gentle-neon", "rose-cute", "minimal-mono"];
+pub const BUILTIN_THEMES: [&str; 6] = [
+    "corewave-dark",
+    "gentle",
+    "gentle-neon",
+    "rose-cute",
+    "gentle-sexy",
+    "minimal-mono",
+];
 
 pub fn is_builtin_theme(name: &str) -> bool {
     BUILTIN_THEMES.contains(&name)
@@ -615,6 +634,7 @@ pub struct Config {
     pub ui: UiConfig,
     pub providers: BTreeMap<ProviderId, ProviderConfig>,
     pub roles: BTreeMap<Role, RoleAssignment>,
+    pub profiles: BTreeMap<String, ModelProfile>,
     pub skills: SkillsConfig,
     pub mods: ModsConfig,
     pub mcp: McpConfig,
@@ -632,6 +652,7 @@ impl Default for Config {
             ui: UiConfig::default(),
             providers: default_providers(),
             roles: default_roles(),
+            profiles: BTreeMap::new(),
             skills: SkillsConfig::default(),
             mods: ModsConfig::default(),
             mcp: McpConfig::default(),
@@ -826,6 +847,42 @@ impl Config {
                 self.ui.theme,
                 BUILTIN_THEMES.join(", ")
             ));
+        }
+
+        for (name, profile) in &self.profiles {
+            if !crate::extension::valid_name(name) {
+                problems.push(format!(
+                    "profiles.{name}: profile name must use lowercase letters, digits, `-` and `_`"
+                ));
+            }
+            if let Some(orch) = &profile.orchestrator {
+                if orch.model.trim().is_empty() {
+                    problems.push(format!(
+                        "profiles.{name}.orchestrator.model must not be empty"
+                    ));
+                }
+                if !orch.provider.can_orchestrate() {
+                    problems.push(format!(
+                        "profiles.{name}.orchestrator.provider cannot be `{}`: it edits files and cannot plan",
+                        orch.provider
+                    ));
+                }
+            }
+            for (role, assignment) in &profile.roles {
+                if assignment.model.trim().is_empty() {
+                    problems.push(format!(
+                        "profiles.{name}.roles.{role}.model must not be empty"
+                    ));
+                }
+                if assignment.provider.spends_anthropic_quota() && !self.orchestrator.allow_fallback
+                {
+                    problems.push(format!(
+                        "profiles.{name}.roles.{role} uses {}, which is reserved for the orchestrator; \
+                         set orchestrator.allow_fallback = true to allow it",
+                        assignment.provider
+                    ));
+                }
+            }
         }
 
         if problems.is_empty() {

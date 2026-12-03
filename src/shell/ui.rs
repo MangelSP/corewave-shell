@@ -8,9 +8,10 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Clear, Paragraph};
 use unicode_width::UnicodeWidthStr;
 
-use super::app::{App, Entry, Kind, Mode};
+use super::app::{App, ConfirmModal, Entry, Kind, Mode};
 use super::editor::ConfigEditor;
 use super::login::{LoginWizard, Method, Step};
+use super::palette::CommandPalette;
 use super::picker::{self, ModelPicker, ModelRow};
 use super::slash::CommandInfo;
 use super::text::{approx_tokens, truncate, wrap};
@@ -45,6 +46,12 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
         Mode::Login(wizard) => draw_login(frame, wizard, body, &theme, &ui_cfg),
         Mode::ModelPicker(picker) => draw_picker(frame, picker, body, &theme, &ui_cfg),
         Mode::Editor(editor) => draw_editor(frame, editor, body, &theme, &ui_cfg),
+        Mode::Palette(palette) => {
+            draw_palette(frame, palette, body, &theme, &ui_cfg);
+        }
+        Mode::Confirm(modal) => {
+            draw_confirm(frame, modal, body, &theme, &ui_cfg);
+        }
     }
     draw_status(frame, app, status, &theme);
 }
@@ -553,6 +560,162 @@ fn draw_editor(
     }
 }
 
+// --- /palette (Ctrl+P) --------------------------------------------------
+
+fn draw_palette(
+    frame: &mut Frame,
+    palette: &CommandPalette,
+    body: Rect,
+    theme: &Theme,
+    ui_cfg: &UiConfig,
+) {
+    let items = palette.visible_items();
+    let max_rows = usize::from(body.height.saturating_sub(7)).clamp(1, 12);
+    let area = centered(body, 76, u16::try_from(max_rows + 6).unwrap_or(18));
+    frame.render_widget(Clear, area);
+    let block = theme
+        .panel_block(ui_cfg.card_style, ui_cfg.surface, theme.border)
+        .title(" Command Palette (Ctrl+P) ");
+    let inner = block.inner(area).inner(ratatui::layout::Margin::new(1, 0));
+    frame.render_widget(block, area);
+    if inner.height < 3 || inner.width < 6 {
+        return;
+    }
+
+    let [search_area, list_area, footer_area] = Layout::vertical([
+        Constraint::Length(2),
+        Constraint::Min(1),
+        Constraint::Length(1),
+    ])
+    .areas(inner);
+
+    let search_line = if palette.query().is_empty() {
+        Line::from(vec![
+            Span::styled("> ", Style::new().fg(theme.accent).bold()),
+            Span::styled(
+                "Type to filter commands, themes, or profiles...",
+                theme.dim_style(),
+            ),
+        ])
+    } else {
+        Line::from(vec![
+            Span::styled("> ", Style::new().fg(theme.accent).bold()),
+            Span::styled(palette.query().to_owned(), Style::new().fg(theme.text)),
+        ])
+    };
+    frame.render_widget(Paragraph::new(search_line), search_area);
+
+    if items.is_empty() {
+        frame.render_widget(
+            Paragraph::new(Span::styled("No matching commands.", theme.dim_style())),
+            list_area,
+        );
+        return;
+    }
+
+    let selected = palette.selected().min(items.len() - 1);
+    let list_height = usize::from(list_area.height);
+    let mut rows: Vec<Line> = Vec::new();
+    let mut item_to_row: Vec<usize> = Vec::with_capacity(items.len());
+    let mut last_group = "";
+    for (idx, item) in items.iter().enumerate() {
+        if item.group != last_group {
+            last_group = item.group;
+            rows.push(Line::from(Span::styled(
+                format!("  {}", item.group),
+                theme.dim_style().add_modifier(Modifier::BOLD),
+            )));
+        }
+        item_to_row.push(rows.len());
+        let is_selected = idx == selected;
+        let style = if is_selected {
+            Style::new().fg(theme.accent_fg).bg(theme.accent).bold()
+        } else {
+            Style::new().fg(theme.text)
+        };
+        let marker = if is_selected { "▸ " } else { "  " };
+        let cmd_style = if is_selected {
+            style
+        } else {
+            theme.dim_style()
+        };
+        rows.push(Line::from(vec![
+            Span::styled(format!("{marker}{:<34}", truncate(&item.label, 33)), style),
+            Span::styled(format!(" {}", item.command), cmd_style),
+        ]));
+    }
+
+    let selected_row = item_to_row[selected];
+    let start = if selected_row >= list_height {
+        selected_row + 1 - list_height
+    } else {
+        0
+    };
+    let end = (start + list_height).min(rows.len());
+    frame.render_widget(Paragraph::new(rows[start..end].to_vec()), list_area);
+
+    let desc = truncate(&items[selected].description, usize::from(footer_area.width));
+    frame.render_widget(
+        Paragraph::new(Span::styled(desc, theme.dim_style())),
+        footer_area,
+    );
+}
+
+// --- confirmation modal -------------------------------------------------
+
+fn draw_confirm(
+    frame: &mut Frame,
+    modal: &ConfirmModal,
+    body: Rect,
+    theme: &Theme,
+    ui_cfg: &UiConfig,
+) {
+    let wrapped = wrap(
+        &modal.reason,
+        usize::from(body.width.min(72)).saturating_sub(4).max(8),
+    );
+    let height = u16::try_from(wrapped.len()).unwrap_or(4).clamp(1, 8) + 6;
+    let area = centered(body, 74, height);
+    frame.render_widget(Clear, area);
+    let block = theme
+        .panel_block(ui_cfg.card_style, ui_cfg.surface, theme.warn)
+        .title(" Confirmation required ");
+    let inner = block.inner(area).inner(ratatui::layout::Margin::new(1, 0));
+    frame.render_widget(block, area);
+    if inner.height < 3 || inner.width < 6 {
+        return;
+    }
+
+    let mut lines: Vec<Line> = wrapped
+        .into_iter()
+        .map(|line| Line::from(Span::styled(line, Style::new().fg(theme.text))))
+        .collect();
+    lines.push(Line::default());
+    lines.push(Line::from(Span::styled(
+        format!("Mode: {}", modal.mode),
+        theme.dim_style(),
+    )));
+    lines.push(Line::default());
+
+    let allow_style = if modal.allow_selected {
+        Style::new().fg(theme.accent_fg).bg(theme.accent).bold()
+    } else {
+        Style::new().fg(theme.text)
+    };
+    let cancel_style = if !modal.allow_selected {
+        Style::new().fg(theme.accent_fg).bg(theme.warn).bold()
+    } else {
+        Style::new().fg(theme.text)
+    };
+    lines.push(Line::from(vec![
+        Span::styled(" [ Allow once ] ", allow_style),
+        Span::raw("   "),
+        Span::styled(" [ Cancel ] ", cancel_style),
+    ]));
+
+    frame.render_widget(Paragraph::new(lines), inner);
+}
+
 // --- status line ----------------------------------------------------------
 
 fn draw_status(frame: &mut Frame, app: &App, area: Rect, theme: &Theme) {
@@ -572,7 +735,7 @@ fn draw_status(frame: &mut Frame, app: &App, area: Rect, theme: &Theme) {
                 Style::new().fg(theme.warn),
             )),
             None => Line::from(Span::styled(
-                " Enter send  Ctrl+J new line  / commands  PgUp/PgDn scroll",
+                " Enter send  Ctrl+J new line  Ctrl+P palette  / commands  PgUp/PgDn scroll",
                 theme.dim_style(),
             )),
         },
@@ -605,6 +768,14 @@ fn draw_status(frame: &mut Frame, app: &App, area: Rect, theme: &Theme) {
                 ))
             }
         }
+        Mode::Palette(_) => Line::from(Span::styled(
+            " Type to filter  Up/Down choose  Enter run  Esc close",
+            theme.dim_style(),
+        )),
+        Mode::Confirm(_) => Line::from(Span::styled(
+            " Left/Right or y/n choose  Enter confirm  Esc cancel",
+            theme.dim_style(),
+        )),
     };
     frame.render_widget(Paragraph::new(left), area);
 

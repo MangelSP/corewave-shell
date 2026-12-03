@@ -12,6 +12,7 @@ mod app;
 mod conversation;
 mod editor;
 mod login;
+mod palette;
 mod picker;
 mod runner;
 mod slash;

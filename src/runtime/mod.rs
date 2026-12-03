@@ -30,7 +30,7 @@ use thiserror::Error;
 use tokio::sync::{RwLock, Semaphore};
 
 use crate::config::store::{self, Loaded, UiUpdate};
-use crate::config::{Config, ConfigError, ProviderId, Role, RoleAssignment};
+use crate::config::{Config, ConfigError, ModelProfile, ProviderId, Role, RoleAssignment};
 use crate::providers::{self, Completion, CompletionRequest, Provider, ProviderError};
 
 pub use usage::ProviderUsage;
@@ -64,6 +64,9 @@ pub enum RuntimeError {
     /// Failover was tried and no provider in the chain could serve the role.
     #[error("`{role}` failed on every provider it was tried on: {summary}")]
     FailedEverywhere { role: Role, summary: String },
+
+    #[error("unknown profile `{0}` (run /profile to see saved profiles)")]
+    ProfileNotFound(String),
 }
 
 /// What a successful [`RuntimeManager::swap`] changed.
@@ -433,6 +436,83 @@ impl RuntimeManager {
         if let Some(density) = change.density {
             state.config.ui.density = density;
         }
+        Ok(())
+    }
+
+    /// Applies a named `[profiles.<name>]` snapshot to the orchestrator and
+    /// roles, persisting to `config.toml` and updating in-memory state.
+    pub async fn apply_profile(&self, name: &str) -> Result<usize, RuntimeError> {
+        let mut state = self.inner.state.write().await;
+        let profile = state
+            .config
+            .profiles
+            .get(name)
+            .cloned()
+            .ok_or_else(|| RuntimeError::ProfileNotFound(name.to_owned()))?;
+
+        let path = self.inner.config_path.clone();
+        let to_apply = profile.clone();
+        tokio::task::spawn_blocking(move || store::apply_profile(&path, &to_apply))
+            .await
+            .expect("the config writer panicked")?;
+
+        let mut updated = 0;
+        if let Some(orch) = profile.orchestrator {
+            state.config.orchestrator.provider = orch.provider;
+            state.config.orchestrator.model = orch.model;
+            updated += 1;
+        }
+        for (role, assignment) in profile.roles {
+            state.config.roles.insert(role, assignment);
+            updated += 1;
+        }
+        Ok(updated)
+    }
+
+    /// Captures the current orchestrator and role assignments into
+    /// `[profiles.<name>]`.
+    pub async fn save_profile(
+        &self,
+        name: &str,
+        description: Option<String>,
+    ) -> Result<(), RuntimeError> {
+        let mut state = self.inner.state.write().await;
+        let profile = ModelProfile {
+            description,
+            orchestrator: Some(RoleAssignment::new(
+                state.config.orchestrator.provider,
+                &state.config.orchestrator.model,
+            )),
+            roles: state.config.roles.clone(),
+        };
+
+        let path = self.inner.config_path.clone();
+        let saved_name = name.to_owned();
+        let saved_profile = profile.clone();
+        tokio::task::spawn_blocking(move || {
+            store::save_profile(&path, &saved_name, &saved_profile)
+        })
+        .await
+        .expect("the config writer panicked")?;
+
+        state.config.profiles.insert(name.to_owned(), profile);
+        Ok(())
+    }
+
+    /// Deletes `[profiles.<name>]` from `config.toml` and memory.
+    pub async fn delete_profile(&self, name: &str) -> Result<(), RuntimeError> {
+        let mut state = self.inner.state.write().await;
+        if !state.config.profiles.contains_key(name) {
+            return Err(RuntimeError::ProfileNotFound(name.to_owned()));
+        }
+
+        let path = self.inner.config_path.clone();
+        let removed = name.to_owned();
+        tokio::task::spawn_blocking(move || store::delete_profile(&path, &removed))
+            .await
+            .expect("the config writer panicked")?;
+
+        state.config.profiles.remove(name);
         Ok(())
     }
 

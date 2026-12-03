@@ -7,7 +7,9 @@ use std::path::{Path, PathBuf};
 use toml_edit::{DocumentMut, Item, Table, TableLike};
 
 use super::error::ConfigError;
-use super::model::{CardStyle, Config, ProjectOverlay, ProviderId, Role, SurfaceMode, UiDensity};
+use super::model::{
+    CardStyle, Config, ModelProfile, ProjectOverlay, ProviderId, Role, SurfaceMode, UiDensity,
+};
 use super::paths;
 use super::secret::Secret;
 
@@ -181,6 +183,78 @@ pub fn set_ui(path: &Path, change: &UiUpdate) -> Result<(), ConfigError> {
         }
         if let Some(density) = change.density {
             set_string(ui, "density", density.as_str());
+        }
+        Ok(())
+    })
+}
+
+/// Saves or updates `[profiles.<name>]` in `path`, preserving comments and
+/// validating before anything is written.
+pub fn save_profile(path: &Path, name: &str, profile: &ModelProfile) -> Result<(), ConfigError> {
+    update(path, |doc| {
+        let profiles = child_table(doc.as_table_mut(), "profiles", "profiles", true)?;
+        profiles.remove(name);
+        let entry = child_table(profiles, name, &format!("profiles.{name}"), false)?;
+        if let Some(desc) = &profile.description {
+            set_string(entry, "description", desc);
+        }
+        if let Some(orch) = &profile.orchestrator {
+            let orch_table = child_table(
+                entry,
+                "orchestrator",
+                &format!("profiles.{name}.orchestrator"),
+                false,
+            )?;
+            set_string(orch_table, "provider", orch.provider.as_str());
+            set_string(orch_table, "model", &orch.model);
+        }
+        if !profile.roles.is_empty() {
+            let roles_table = child_table(entry, "roles", &format!("profiles.{name}.roles"), true)?;
+            for (role, assignment) in &profile.roles {
+                let role_table = child_table(
+                    roles_table,
+                    role.as_str(),
+                    &format!("profiles.{name}.roles.{role}"),
+                    false,
+                )?;
+                set_string(role_table, "provider", assignment.provider.as_str());
+                set_string(role_table, "model", &assignment.model);
+            }
+        }
+        Ok(())
+    })
+}
+
+/// Deletes `[profiles.<name>]` from `path`.
+pub fn delete_profile(path: &Path, name: &str) -> Result<(), ConfigError> {
+    update(path, |doc| {
+        if let Some(profiles) = doc
+            .as_table_mut()
+            .get_mut("profiles")
+            .and_then(Item::as_table_like_mut)
+        {
+            profiles.remove(name);
+        }
+        Ok(())
+    })
+}
+
+/// Applies `profile`'s orchestrator and role assignments to `path` in one
+/// atomic config write.
+pub fn apply_profile(path: &Path, profile: &ModelProfile) -> Result<(), ConfigError> {
+    update(path, |doc| {
+        if let Some(orch) = &profile.orchestrator {
+            let table = child_table(doc.as_table_mut(), "orchestrator", "orchestrator", false)?;
+            set_string(table, "provider", orch.provider.as_str());
+            set_string(table, "model", &orch.model);
+        }
+        if !profile.roles.is_empty() {
+            let roles = child_table(doc.as_table_mut(), "roles", "roles", true)?;
+            for (role, assignment) in &profile.roles {
+                let entry = child_table(roles, role.as_str(), &format!("roles.{role}"), false)?;
+                set_string(entry, "provider", assignment.provider.as_str());
+                set_string(entry, "model", &assignment.model);
+            }
         }
         Ok(())
     })

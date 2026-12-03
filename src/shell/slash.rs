@@ -114,6 +114,16 @@ pub const COMMANDS: &[CommandInfo] = &[
         "/theme [list | <preset> | surface <transparent|tinted> | style <rounded|float|plain> | density <comfortable|compact>]",
         "Switch color theme, surface, card style or density",
     ),
+    info(
+        "palette",
+        "/palette",
+        "Open the searchable command palette (Ctrl+P)",
+    ),
+    info(
+        "profile",
+        "/profile [list | use <name> | save <name> | delete <name>]",
+        "List, apply, save, or delete model profiles",
+    ),
     info("quit", "/quit", "Leave cwsh"),
 ];
 
@@ -178,6 +188,14 @@ pub enum ThemeAction {
     SetDensity(UiDensity),
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ProfileAction {
+    List,
+    Use(String),
+    Save(String),
+    Delete(String),
+}
+
 /// What `/model <name>` or `/model <provider> <name>` asks for.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ModelChange {
@@ -214,6 +232,8 @@ pub enum Command {
     Attachments(AttachmentsAction),
     MediaSetup,
     Theme(ThemeAction),
+    Palette,
+    Profile(ProfileAction),
     Cancel,
     Quit,
 }
@@ -316,6 +336,8 @@ pub fn parse(line: &str) -> Result<Command, ParseError> {
             _ => Err(ParseError::Usage(usage_of("media"))),
         },
         "theme" => parse_theme(&args),
+        "palette" => no_args(Command::Palette, "palette"),
+        "profile" => parse_profile(&args),
         "quit" | "exit" => no_args(Command::Quit, "quit"),
         "config" => match args.as_slice() {
             [] => Ok(Command::Config(ConfigAction::Summary)),
@@ -384,6 +406,25 @@ fn parse_theme(args: &[&str]) -> Result<Command, ParseError> {
             }
         }
         _ => Err(ParseError::Usage(usage_of("theme"))),
+    }
+}
+
+fn parse_profile(args: &[&str]) -> Result<Command, ParseError> {
+    match args {
+        [] | ["list"] => Ok(Command::Profile(ProfileAction::List)),
+        ["use", name] => Ok(Command::Profile(ProfileAction::Use(checked_name(
+            name, "profile",
+        )?))),
+        ["save", name] => Ok(Command::Profile(ProfileAction::Save(checked_name(
+            name, "profile",
+        )?))),
+        ["delete", name] => Ok(Command::Profile(ProfileAction::Delete(checked_name(
+            name, "profile",
+        )?))),
+        [name] => Ok(Command::Profile(ProfileAction::Use(checked_name(
+            name, "profile",
+        )?))),
+        _ => Err(ParseError::Usage(usage_of("profile"))),
     }
 }
 
@@ -676,5 +717,43 @@ mod tests {
             Err(ParseError::Invalid(_))
         ));
         assert!(matches!(parse("/theme a b c"), Err(ParseError::Usage(_))));
+    }
+
+    #[test]
+    fn parses_palette_profile_and_gentle_themes() {
+        assert_eq!(parse("/palette"), Ok(Command::Palette));
+        assert_eq!(
+            parse("/theme gentle"),
+            Ok(Command::Theme(ThemeAction::SetPreset("gentle".into())))
+        );
+        assert_eq!(
+            parse("/theme gentle-sexy"),
+            Ok(Command::Theme(ThemeAction::SetPreset("gentle-sexy".into())))
+        );
+        assert_eq!(parse("/profile"), Ok(Command::Profile(ProfileAction::List)));
+        assert_eq!(
+            parse("/profile list"),
+            Ok(Command::Profile(ProfileAction::List))
+        );
+        assert_eq!(
+            parse("/profile use fast"),
+            Ok(Command::Profile(ProfileAction::Use("fast".into())))
+        );
+        assert_eq!(
+            parse("/profile fast"),
+            Ok(Command::Profile(ProfileAction::Use("fast".into())))
+        );
+        assert_eq!(
+            parse("/profile save fast"),
+            Ok(Command::Profile(ProfileAction::Save("fast".into())))
+        );
+        assert_eq!(
+            parse("/profile delete fast"),
+            Ok(Command::Profile(ProfileAction::Delete("fast".into())))
+        );
+        assert!(matches!(
+            parse("/profile save BadName"),
+            Err(ParseError::Invalid(_))
+        ));
     }
 }

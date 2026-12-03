@@ -42,6 +42,23 @@ pub const COREWAVE_DARK: Theme = Theme {
     assistant_badge: Color::Magenta,
 };
 
+pub const GENTLE: Theme = Theme {
+    name: "gentle",
+    description: "Official Gentle Steel-blue & warm gold palette on deep slate",
+    accent: Color::Rgb(127, 180, 202),
+    accent_fg: Color::Rgb(6, 8, 15),
+    surface_bg: Color::Rgb(6, 8, 15),
+    border: Color::Rgb(127, 180, 202),
+    border_muted: Color::Rgb(49, 51, 66),
+    text: Color::Rgb(243, 246, 249),
+    dim: Color::Rgb(92, 97, 112),
+    ok: Color::Rgb(183, 204, 133),
+    warn: Color::Rgb(222, 186, 135),
+    err: Color::Rgb(203, 124, 148),
+    user_badge: Color::Rgb(127, 180, 202),
+    assistant_badge: Color::Rgb(224, 193, 90),
+};
+
 pub const GENTLE_NEON: Theme = Theme {
     name: "gentle-neon",
     description: "Electric cyan, purple, and hot-pink neon accents",
@@ -61,19 +78,36 @@ pub const GENTLE_NEON: Theme = Theme {
 
 pub const ROSE_CUTE: Theme = Theme {
     name: "rose-cute",
-    description: "Soft rosewater, lavender, and warm pastel accents",
-    accent: Color::Rgb(245, 169, 184),
-    accent_fg: Color::Rgb(28, 22, 30),
-    surface_bg: Color::Rgb(28, 23, 32),
-    border: Color::Rgb(234, 154, 151),
-    border_muted: Color::Rgb(110, 106, 134),
-    text: Color::Rgb(224, 222, 244),
-    dim: Color::Rgb(144, 140, 170),
-    ok: Color::Rgb(156, 207, 216),
-    warn: Color::Rgb(246, 193, 119),
-    err: Color::Rgb(235, 111, 146),
-    user_badge: Color::Rgb(245, 169, 184),
-    assistant_badge: Color::Rgb(196, 167, 231),
+    description: "Gentleman Cute: soft rose, active pink, mint, and champagne",
+    accent: Color::Rgb(240, 149, 200),
+    accent_fg: Color::Rgb(6, 4, 7),
+    surface_bg: Color::Rgb(6, 4, 7),
+    border: Color::Rgb(255, 177, 221),
+    border_muted: Color::Rgb(86, 48, 64),
+    text: Color::Rgb(246, 239, 243),
+    dim: Color::Rgb(167, 142, 155),
+    ok: Color::Rgb(180, 231, 199),
+    warn: Color::Rgb(242, 184, 109),
+    err: Color::Rgb(255, 113, 143),
+    user_badge: Color::Rgb(240, 149, 200),
+    assistant_badge: Color::Rgb(224, 194, 122),
+};
+
+pub const GENTLE_SEXY: Theme = Theme {
+    name: "gentle-sexy",
+    description: "Gentleman Sexy: hot magenta, violet, and champagne on obsidian",
+    accent: Color::Rgb(244, 56, 136),
+    accent_fg: Color::Rgb(6, 4, 7),
+    surface_bg: Color::Rgb(6, 4, 7),
+    border: Color::Rgb(255, 79, 154),
+    border_muted: Color::Rgb(86, 48, 64),
+    text: Color::Rgb(246, 239, 243),
+    dim: Color::Rgb(167, 142, 155),
+    ok: Color::Rgb(210, 203, 208),
+    warn: Color::Rgb(242, 184, 109),
+    err: Color::Rgb(255, 113, 143),
+    user_badge: Color::Rgb(244, 56, 136),
+    assistant_badge: Color::Rgb(196, 155, 255),
 };
 
 pub const MINIMAL_MONO: Theme = Theme {
@@ -93,7 +127,14 @@ pub const MINIMAL_MONO: Theme = Theme {
     assistant_badge: Color::Gray,
 };
 
-pub const PRESETS: &[Theme] = &[COREWAVE_DARK, GENTLE_NEON, ROSE_CUTE, MINIMAL_MONO];
+pub const PRESETS: &[Theme] = &[
+    COREWAVE_DARK,
+    GENTLE,
+    GENTLE_NEON,
+    ROSE_CUTE,
+    GENTLE_SEXY,
+    MINIMAL_MONO,
+];
 
 impl Theme {
     pub fn by_name(name: &str) -> Option<Self> {
