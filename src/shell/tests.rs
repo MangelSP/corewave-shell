@@ -1425,3 +1425,32 @@ fn cancel_command_aborts_active_task() {
     assert_eq!(effects, vec![Effect::CancelTask]);
     assert!(!app.is_busy());
 }
+
+// --- Feature 5.2: Universal Context & Media Bridge -------------------------
+
+#[test]
+fn attach_attachments_and_media_setup_commands_produce_expected_effects() {
+    let mut app = app();
+
+    let e1 = send(&mut app, "/attach file README.md");
+    assert!(matches!(e1.as_slice(), [Effect::Attach(_)]));
+
+    let e2 = send(&mut app, "/attachments clear");
+    assert!(matches!(e2.as_slice(), [Effect::Attachments(_)]));
+
+    let e3 = send(&mut app, "/media setup");
+    assert_eq!(e3, vec![Effect::MediaSetup]);
+
+    app.update(Msg::AttachmentsUpdated(vec![
+        crate::media::AttachmentSummary {
+            id: "res-1".into(),
+            name: "shot.png".into(),
+            kind: crate::media::detect::MediaKind::Image,
+            size_bytes: 128,
+            status: "OCR completed".into(),
+            estimated_tokens: 10,
+        },
+    ]));
+    let rendered = screen(&mut app, 100, 24);
+    assert!(rendered.contains("ATTACH:1"), "{rendered}");
+}

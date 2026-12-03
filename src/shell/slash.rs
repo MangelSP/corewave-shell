@@ -91,6 +91,21 @@ pub const COMMANDS: &[CommandInfo] = &[
         "Show or change the permission profile",
     ),
     info("cancel", "/cancel", "Cancel the running or pending task"),
+    info(
+        "attach",
+        "/attach [file|image|video|folder|url|clipboard] [target]",
+        "Attach a file, image, video, folder, URL, or clipboard item",
+    ),
+    info(
+        "attachments",
+        "/attachments [list|clear|remove <id>|inspect <id>]",
+        "Manage or inspect prepared attachments",
+    ),
+    info(
+        "media",
+        "/media [setup]",
+        "Inspect local OCR/video tools (no automatic installation)",
+    ),
     info("quit", "/quit", "Leave cwsh"),
 ];
 
@@ -121,6 +136,22 @@ pub enum DetectAction {
 pub enum ModsAction {
     List,
     Toggle(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AttachTarget {
+    File(String),
+    Folder(String),
+    Url(String),
+    Clipboard,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AttachmentsAction {
+    List,
+    Clear,
+    Remove(String),
+    Inspect(String),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -162,6 +193,9 @@ pub enum Command {
     Mcp,
     Mode(Option<InteractionMode>),
     Permissions(PermissionsAction),
+    Attach(AttachTarget),
+    Attachments(AttachmentsAction),
+    MediaSetup,
     Cancel,
     Quit,
 }
@@ -247,6 +281,22 @@ pub fn parse(line: &str) -> Result<Command, ParseError> {
             _ => Err(ParseError::Usage(usage_of("permissions"))),
         },
         "cancel" => no_args(Command::Cancel, "cancel"),
+        "attach" => parse_attach(rest),
+        "attachments" => match args.as_slice() {
+            [] | ["list"] => Ok(Command::Attachments(AttachmentsAction::List)),
+            ["clear"] => Ok(Command::Attachments(AttachmentsAction::Clear)),
+            ["remove", id] => Ok(Command::Attachments(AttachmentsAction::Remove(
+                (*id).to_owned(),
+            ))),
+            ["inspect", id] => Ok(Command::Attachments(AttachmentsAction::Inspect(
+                (*id).to_owned(),
+            ))),
+            _ => Err(ParseError::Usage(usage_of("attachments"))),
+        },
+        "media" => match args.as_slice() {
+            [] | ["setup"] => Ok(Command::MediaSetup),
+            _ => Err(ParseError::Usage(usage_of("media"))),
+        },
         "quit" | "exit" => no_args(Command::Quit, "quit"),
         "config" => match args.as_slice() {
             [] => Ok(Command::Config(ConfigAction::Summary)),
@@ -285,6 +335,24 @@ pub fn parse(line: &str) -> Result<Command, ParseError> {
             _ => Err(ParseError::Usage(usage_of("swap"))),
         },
         other => Err(ParseError::Unknown(other.to_owned())),
+    }
+}
+
+fn parse_attach(rest: &str) -> Result<Command, ParseError> {
+    if rest.is_empty() {
+        return Err(ParseError::Usage(usage_of("attach")));
+    }
+    let (head, tail) = rest.split_once(char::is_whitespace).unwrap_or((rest, ""));
+    let tail = tail.trim();
+    match head {
+        "clipboard" if tail.is_empty() => Ok(Command::Attach(AttachTarget::Clipboard)),
+        "folder" if !tail.is_empty() => Ok(Command::Attach(AttachTarget::Folder(tail.to_owned()))),
+        "url" if !tail.is_empty() => Ok(Command::Attach(AttachTarget::Url(tail.to_owned()))),
+        "file" | "image" | "video" if !tail.is_empty() => {
+            Ok(Command::Attach(AttachTarget::File(tail.to_owned())))
+        }
+        _ if !rest.is_empty() => Ok(Command::Attach(AttachTarget::File(rest.to_owned()))),
+        _ => Err(ParseError::Usage(usage_of("attach"))),
     }
 }
 
