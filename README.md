@@ -5,12 +5,11 @@ manages local resources and protects your subscription quotas.
 
 The binary is called **`cwsh`**.
 
-> **Status: early development (Phases 1-4 done, Phase 5 in progress).**
-> Configuration, providers, role hot-swapping, the Claude Opus orchestrator,
-> the interactive shell (`/login`, slash commands, embedded config editor) and
-> the skills and mods loaders work today, and the orchestrator can run on your
-> existing Claude Code login instead of an API key. Not built yet: an MCP
-> client (see `/mcp`) and the rest of the roadmap below.
+> **Status: Phases 1-5, Feature 5.2 (Universal Context & Media Bridge), and Feature 5.3 (Interaction Modes & Permission Control) done.**
+> Configuration, providers (API + Claude Code + Junie + Antigravity + TypeSafe AI Jev),
+> role hot-swapping, `/model` picker, interaction & permission modes, media/context
+> bridge (`/attach`, `/media setup`), skills and mods loaders all work today.
+> Not built yet: an MCP client (see `/mcp`) and Phases 6-9 on the roadmap below.
 
 ## Core idea
 
@@ -99,7 +98,8 @@ cwsh config show     # print the effective config (API keys masked)
 cwsh roles           # who serves each role, and whether it is ready
 cwsh swap coder openai gpt-4o      # hot-swap a subagent (saved to config.toml)
 cwsh run "add a --verbose flag"    # Opus plans, delegates, validates
-cwsh                 # start the interactive shell
+cwsh --mode plan --permissions plan   # start the shell in read-only planning mode
+cwsh                 # start the interactive shell (default: auto mode, ask permissions)
 ```
 
 `cwsh run` needs `ANTHROPIC_API_KEY` for the orchestrator plus at least the
@@ -143,6 +143,8 @@ CLI subcommands available now:
 | `cwsh swap <role> <provider> <model>` | Hot-swap a role and save it (comments in `config.toml` are kept) |
 | `cwsh run <goal>`       | Plan with Opus, run the tasks, validate       |
 
+Global flags: `--config <path>`, `--mode <chat|research|plan|execute|auto>`, `--permissions <ask|auto|plan|skip>`.
+
 ## The interactive shell
 
 Run `cwsh` with no arguments. Type a goal and press Enter: Opus plans it, hands
@@ -175,6 +177,13 @@ when its provider cannot run). Start with `/login` if nothing is connected yet.
 | `/skills`, `/skills run <name> [args]`      | List skills / run one as a goal                          |
 | `/mods`, `/mods toggle <name>`              | List mods / switch one on or off (saved)                 |
 | `/mcp`                                      | List the MCP servers in your config (no client yet, so nothing is started) |
+| `/chat`, `/research`, `/plan`, `/execute`, `/auto` | Switch interaction mode directly              |
+| `/mode [chat|research|plan|execute|auto]`   | Show or set the current interaction mode                 |
+| `/permissions [ask|auto|plan|skip|status|reset]` | Show, set, or reset the active permission profile   |
+| `/cancel`                                   | Cancel the running or pending task                       |
+| `/attach [file|image|video|folder|url|clipboard] [target]` | Attach a file, image, video, folder, URL, or clipboard item |
+| `/attachments [list|clear|remove <id>|inspect <id>]` | Manage or inspect prepared session attachments  |
+| `/media [setup]`                            | Read-only environment report for local OCR/video tools   |
 | `/quit`                                     | Leave                                                    |
 
 Things worth knowing:
@@ -220,6 +229,43 @@ Things worth knowing:
 - **Cancelling** (`Ctrl+C`) stops waiting for the goal and drops its in-flight
   calls; tokens already spent still show in `/cost`.
 
+## Interaction modes & permissions (Feature 5.3)
+
+`cwsh` separates **what kind of work you want** from **what actions it may perform**:
+
+- **Interaction modes** (`--mode` or `/mode`, `/chat`, `/research`, `/plan`, `/execute`, `/auto`):
+  - `chat`: normal conversation; replies directly without spawning subagents or editing files.
+  - `research`: read-only investigation and analysis; never mutates the workspace.
+  - `plan`: analyzes the request and proposes an implementation plan without executing it.
+  - `execute`: runs the plan->execute->validate workflow subject to the active permission policy.
+  - `auto` *(default)*: classifies intent first so greetings (`"Hola"`) stay in `chat` instead of triggering a multi-agent workflow, and asks when ambiguous.
+- **Permission modes** (`--permissions` or `/permissions`, default `ask`):
+  - `ask`: prompts (`[y/N]`) before workspace writes or high-risk actions.
+  - `auto`: allows actions pre-authorized in `[permissions.policy]`, still confirming high-risk operations.
+  - `plan`: strict read-only; blocks file edits and mutable commands even under `/execute`.
+  - `skip`: skips ordinary in-scope confirmations for the session/project; never bypasses high-risk operations (deletions, installs, privileged commands, global config changes, external uploads) or mandatory security restrictions.
+
+**Non-escalation rule:** effective permissions are always the intersection of
+`InteractionMode ∩ PermissionPolicy ∩ ProviderCapabilities ∩ WorkspaceScope ∩ MandatorySecurity`.
+A project's `.corewave.toml` can never elevate global permissions or disable security restrictions.
+
+### TypeSafe AI Jev (`[system_one]`)
+
+`cwsh` includes a dedicated `SystemOneClient` (`POST /v1/systemone`, default model `jev-latest`) for TypeSafe AI's **Jev** System One decision model. Unlike generative LLMs, Jev returns calibrated typed decisions (`noul`, `choice`, `score`) in a single pass—used in `auto` mode for fast intent classification and high-risk gating, with an automatic local heuristic fallback when unconfigured or offline. Enable it under `[system_one]` with `TYPESAFE_API_KEY`.
+
+## Universal context & media bridge (Feature 5.2)
+
+`cwsh` maintains a session-scoped `MediaStore` so you can attach a resource once and reuse the extracted context across any provider or model without re-running OCR or mutating original files:
+
+- **Input & detection:** `/attach` (file, image, video, folder, URL, or clipboard) detects formats by magic bytes/headers rather than trusting extensions alone, enforces configurable size/count limits, and blocks path traversal, symlink escapes, and secret files (`.env`, `*.pem`, `*.key`, `id_rsa`, etc.).
+- **Engines:**
+  - **Documents:** UTF-8 text, Markdown, CSV, JSON, XML, source code, logs, DOCX (`word/document.xml`), and PDF (`pdftotext`, flagging scanned pages that need OCR).
+  - **Images & local OCR:** pure-Rust header dimensions + optional local `TesseractOcr` subprocess. When no text is detected or OCR is unavailable, `cwsh` never fabricates descriptions and warns explicitly that OCR is not visual understanding.
+  - **Video:** optional `ffprobe` metadata + bounded `ffmpeg` frame sampling (`max_frames` cap).
+  - **Folders:** safe inventory respecting `.gitignore`, `.cwshignore`, and default exclusions (`.git`, `node_modules`, `target`, `build`, `dist`, `.venv`, `vendor`, secrets).
+  - **Provider adaptation:** models/adapters with vision (e.g., Anthropic API, `gpt-4o`) receive native image references, while text-only models/CLIs (e.g., `claude_code`, DeepSeek) receive budgeted `<attachment>` text packages with explicit capability warnings.
+- **Component Analyzer (`/media setup`):** read-only inspection of OS, arch, CPU cores, and `PATH` tools (`tesseract`, `ffmpeg`, `ffprobe`, `pdftotext`) with manual install hints. `cwsh` never installs software automatically and never runs `sudo`.
+
 ## Skills and mods
 
 Both are plain Markdown files you write, kept next to your config
@@ -262,8 +308,10 @@ Safety:
 ## How `cwsh run` works
 
 1. **Plan.** Claude Opus splits the goal into at most 12 tasks, each for one
-   role, with dependencies. A malformed plan is sent back once to be repaired;
-   a cyclic or unknown-role plan is rejected.
+   role, with dependencies. The planner is told which roles currently have
+   workspace access (`[workspace]` vs `[text-only]`) so file-reading/editing
+   tasks are not sent to text-only models. A malformed plan is sent back once
+   to be repaired; a cyclic or unknown-role plan is rejected.
 2. **Execute.** Independent tasks run in parallel on whoever currently serves
    the role. A task whose dependency failed is skipped.
 3. **Validate.** Opus reviews the results. It may send work back **once**
@@ -308,10 +356,11 @@ Safety rails:
 
 - Subagent output reaches Opus wrapped in `<result>` tags and flagged as
   untrusted data, so a poisoned file cannot give Opus orders.
-- Each provider has a concurrency limit (Ollama and Junie default to 1). Junie
-  also takes a per-directory lock, so two agents never edit the same project.
-- Junie runs with a minimal environment: your other providers' API keys are
-  not passed to it.
+- Each provider has a concurrency limit (Ollama, Junie, and Antigravity default
+  to 1). Junie and Antigravity also take a per-directory lock when running in a
+  workspace, so two agents never edit the same project at once.
+- Junie and Antigravity run with a minimal environment: your other providers'
+  API keys are not passed to them.
 - Anthropic is refused for worker roles unless `orchestrator.allow_fallback`
   is true.
 
@@ -319,16 +368,20 @@ Safety rails:
 
 ```
 src/
-  main.rs, cli.rs   CLI entry point (clap)
+  main.rs, cli.rs   CLI entry point (clap, --mode, --permissions)
   commands.rs       `roles`, `swap` and `run`
   config/           typed schema, validation, secrets, paths, file store
+  policy/           interaction modes, permission policy, Jev + heuristic intent
+  media/            MediaStore, magic-byte detect, security, docs, OCR, video,
+                    folders, clipboard, provider capabilities, /media setup
   providers/        anthropic, openai_compat (DeepSeek, OpenAI, Gemini,
-                    Ollama), junie_cli, claude_code and antigravity
-                    (subprocesses, sharing cli_agent)
-  runtime/          RuntimeManager: hot-swap, semaphores, workspace locks
-  orchestrator/     Claude Opus planning, delegation and validation
+                    Ollama), junie_cli, claude_code, antigravity (cli_agent),
+                    and typesafe (System One Jev client)
+  runtime/          RuntimeManager: hot-swap, semaphores, workspace locks,
+                    built-in model catalog
+  orchestrator/     Claude Opus planning, role capability routing, validation
   shell/            ratatui TUI: app state (no I/O), ui, runner, slash
-                    commands, /login wizard, config editor
+                    commands, /login wizard, /model picker, config editor
   discovery.rs      finds the AI tools installed on this machine (`detect`)
   extension.rs      shared reader for skills and mods (frontmatter, limits)
   skills/, mods/    `/skills` prompt templates, `/mods` standing instructions
@@ -340,6 +393,13 @@ src/
 2. **Phase 2:** providers, `RuntimeManager` with hot-swap, Opus orchestrator. *(done)*
 3. **Phase 3:** interactive TUI shell, `/login`, slash commands, embedded editor. *(done)*
 4. **Phase 4:** skills and mods loaders, full test coverage. *(done)*
+5. **Phase 5:** local AI tools (`claude_code`, `junie`, `antigravity`), per-model context budget, failover, `/model` picker, role capability awareness. *(done)*
+6. **Feature 5.2:** Universal Context & Media Bridge (`/attach`, `/attachments`, `/media setup`). *(done)*
+7. **Feature 5.3:** Interaction Modes & Permission Control + TypeSafe AI Jev (`[system_one]`). *(done)*
+8. **Phase 6:** isolated worker execution (git worktrees).
+9. **Phase 7:** file-first persistent memory (`.cwsh/STATE.md`).
+10. **Phase 8:** agent task manager.
+11. **Phase 9:** lazy MCP client & on-demand skills.
 
 ## Contributing
 
