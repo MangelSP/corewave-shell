@@ -6,6 +6,7 @@ use std::time::Duration;
 
 use tokio::process::Command;
 
+#[allow(dead_code)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ClipboardContent {
     Text(String),
