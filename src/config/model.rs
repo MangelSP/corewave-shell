@@ -608,6 +608,7 @@ pub struct UiConfig {
     pub surface: SurfaceMode,
     pub card_style: CardStyle,
     pub density: UiDensity,
+    pub show_rail: bool,
 }
 
 impl Default for UiConfig {
@@ -617,6 +618,7 @@ impl Default for UiConfig {
             surface: SurfaceMode::Transparent,
             card_style: CardStyle::Rounded,
             density: UiDensity::Comfortable,
+            show_rail: true,
         }
     }
 }

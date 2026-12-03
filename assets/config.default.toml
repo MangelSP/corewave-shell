@@ -98,6 +98,7 @@ theme = "corewave-dark"
 surface = "transparent"
 card_style = "rounded"
 density = "comfortable"
+show_rail = true
 
 # --- Providers ---------------------------------------------------------------
 

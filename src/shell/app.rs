@@ -13,6 +13,7 @@ use ratatui::crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModif
 use ratatui::style::Style;
 use ratatui_textarea::TextArea;
 
+use super::changes::{ChangeEntry, ChangesAction, ChangesViewer};
 use super::conversation::Conversation;
 use super::editor::{self, ConfigEditor};
 use super::login::{self, LoginWizard, Submission};
@@ -108,6 +109,23 @@ pub enum Mode {
     Editor(Box<ConfigEditor>),
     Palette(Box<CommandPalette>),
     Confirm(Box<ConfirmModal>),
+    Changes(Box<ChangesViewer>),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LiveTaskState {
+    Pending,
+    Running,
+    Done,
+    Failed,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LiveTask {
+    pub id: String,
+    pub role: Role,
+    pub instruction: String,
+    pub state: LiveTaskState,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -148,6 +166,11 @@ pub enum Msg {
         outcome: IntentOutcome,
     },
     AttachmentsUpdated(Vec<AttachmentSummary>),
+    GitChangesLoaded(Result<Vec<ChangeEntry>, String>),
+    GitDiffLoaded {
+        path: String,
+        result: Result<Vec<String>, String>,
+    },
     Info(String),
     Failure(String),
 }
@@ -197,6 +220,11 @@ pub enum Effect {
     ApplyProfile(String),
     SaveProfile(String),
     DeleteProfile(String),
+    LoadGitChanges,
+    LoadGitDiff {
+        path: String,
+        untracked: bool,
+    },
 }
 
 /// How much of the findings `Effect::Detect` reports, and whether it acts.
@@ -233,6 +261,8 @@ pub struct App {
     quit_armed: bool,
     /// The goal being worked on, saved to the conversation when it finishes.
     pending_goal: Option<String>,
+    pub live_tasks: Vec<LiveTask>,
+    pub phase_label: Option<String>,
 }
 
 impl App {
@@ -262,6 +292,8 @@ impl App {
             history_draft: String::new(),
             quit_armed: false,
             pending_goal: None,
+            live_tasks: Vec::new(),
+            phase_label: None,
         }
     }
 
@@ -305,11 +337,14 @@ impl App {
                 Vec::new()
             }
             Msg::Progress(event) => {
-                let line = describe(&event, &self.config.orchestrator.model);
-                if let Some(busy) = &mut self.busy {
-                    busy.label.clone_from(&line);
+                self.on_progress(&event);
+                if !matches!(event, orchestrator::Event::PlanReady { .. }) {
+                    let line = describe(&event, &self.config.orchestrator.model);
+                    if let Some(busy) = &mut self.busy {
+                        busy.label.clone_from(&line);
+                    }
+                    self.push(Entry::progress(line));
                 }
-                self.push(Entry::progress(line));
                 Vec::new()
             }
             Msg::Snapshot(snapshot) => {
@@ -364,6 +399,20 @@ impl App {
                 self.attachments = list;
                 Vec::new()
             }
+            Msg::GitChangesLoaded(result) => {
+                if let Mode::Changes(viewer) = &mut self.mode
+                    && let Some((path, untracked)) = viewer.set_entries(result)
+                {
+                    return vec![Effect::LoadGitDiff { path, untracked }];
+                }
+                Vec::new()
+            }
+            Msg::GitDiffLoaded { path, result } => {
+                if let Mode::Changes(viewer) = &mut self.mode {
+                    viewer.set_diff(path, result);
+                }
+                Vec::new()
+            }
             Msg::Info(text) => {
                 self.push(Entry::system(text));
                 Vec::new()
@@ -401,7 +450,7 @@ impl App {
             Mode::Login(wizard) => wizard.paste(text),
             Mode::ModelPicker(picker) => picker.paste(text),
             Mode::Editor(editor) => editor.paste(text),
-            Mode::Palette(_) | Mode::Confirm(_) => {}
+            Mode::Palette(_) | Mode::Confirm(_) | Mode::Changes(_) => {}
         }
     }
 
@@ -445,6 +494,17 @@ impl App {
                 }
             },
             Mode::Confirm(_) => self.confirm_key(key),
+            Mode::Changes(viewer) => match viewer.handle_key(key) {
+                ChangesAction::Continue => Vec::new(),
+                ChangesAction::Close => {
+                    self.mode = Mode::Chat;
+                    Vec::new()
+                }
+                ChangesAction::Refresh => vec![Effect::LoadGitChanges],
+                ChangesAction::LoadDiff { path, untracked } => {
+                    vec![Effect::LoadGitDiff { path, untracked }]
+                }
+            },
         }
     }
 
@@ -579,6 +639,11 @@ impl App {
         if is_ctrl(&key, 'p') {
             self.mode = Mode::Palette(Box::new(CommandPalette::new(&self.config)));
             return Vec::new();
+        }
+        if key.modifiers.contains(KeyModifiers::ALT) && matches!(key.code, KeyCode::Char('g' | 'G'))
+        {
+            self.mode = Mode::Changes(Box::new(ChangesViewer::loading()));
+            return vec![Effect::LoadGitChanges];
         }
 
         let popup = self.completions();
@@ -922,6 +987,7 @@ impl App {
             return Vec::new();
         };
         self.busy = None;
+        self.phase_label = None;
         match result {
             Ok(report) => {
                 for entry in views::report_entries(&report) {
@@ -986,6 +1052,8 @@ impl App {
                     return Vec::new();
                 }
                 self.conversation.clear();
+                self.live_tasks.clear();
+                self.phase_label = None;
                 self.transcript = views::banner(
                     &Snapshot {
                         config: self.config.clone(),
@@ -1065,6 +1133,7 @@ impl App {
                 if self.busy.is_some() {
                     self.busy = None;
                     self.pending_goal = None;
+                    self.phase_label = None;
                     self.push(Entry::system("Cancelled active task."));
                     vec![Effect::CancelTask]
                 } else {
@@ -1104,7 +1173,18 @@ impl App {
                         ..Default::default()
                     })]
                 }
+                ThemeAction::SetShowRail(show_rail) => {
+                    self.config.ui.show_rail = show_rail;
+                    vec![Effect::SetUi(UiUpdate {
+                        show_rail: Some(show_rail),
+                        ..Default::default()
+                    })]
+                }
             },
+            Command::Changes => {
+                self.mode = Mode::Changes(Box::new(ChangesViewer::loading()));
+                vec![Effect::LoadGitChanges]
+            }
             Command::Palette => {
                 self.mode = Mode::Palette(Box::new(CommandPalette::new(&self.config)));
                 Vec::new()
@@ -1168,6 +1248,54 @@ impl App {
         vec![Effect::Compact {
             history: self.conversation.full_text(),
         }]
+    }
+
+    fn on_progress(&mut self, event: &orchestrator::Event) {
+        match event {
+            orchestrator::Event::Planning => {
+                self.live_tasks.clear();
+                self.phase_label = Some("Planning...".to_owned());
+            }
+            orchestrator::Event::Planned { tasks } => {
+                self.phase_label = Some(if *tasks == 0 {
+                    "Answering directly".to_owned()
+                } else {
+                    format!("Running {tasks} task(s)")
+                });
+            }
+            orchestrator::Event::PlanReady { tasks } => {
+                self.live_tasks = tasks
+                    .iter()
+                    .map(|t| LiveTask {
+                        id: t.id.clone(),
+                        role: t.role,
+                        instruction: t.instruction.clone(),
+                        state: LiveTaskState::Pending,
+                    })
+                    .collect();
+            }
+            orchestrator::Event::TaskStarted { id, .. } => {
+                if let Some(task) = self.live_tasks.iter_mut().find(|t| t.id == *id) {
+                    task.state = LiveTaskState::Running;
+                }
+            }
+            orchestrator::Event::TaskFinished { id, success } => {
+                if let Some(task) = self.live_tasks.iter_mut().find(|t| t.id == *id) {
+                    task.state = if *success {
+                        LiveTaskState::Done
+                    } else {
+                        LiveTaskState::Failed
+                    };
+                }
+            }
+            orchestrator::Event::Validating => {
+                self.phase_label = Some("Validating...".to_owned());
+            }
+            orchestrator::Event::Revising { tasks } => {
+                self.phase_label = Some(format!("Revising {tasks} task(s)"));
+            }
+            orchestrator::Event::FailedOver { .. } => {}
+        }
     }
 }
 

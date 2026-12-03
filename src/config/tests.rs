@@ -733,6 +733,7 @@ fn set_ui_updates_fields_preserving_comments() {
             surface: Some(SurfaceMode::Tinted),
             card_style: Some(CardStyle::Float),
             density: Some(UiDensity::Compact),
+            ..Default::default()
         },
     )
     .unwrap();

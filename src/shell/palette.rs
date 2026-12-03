@@ -144,6 +144,20 @@ impl CommandPalette {
             None,
             "Tighter transcript spacing without blank separators",
         ));
+        items.push(entry(
+            "Appearance",
+            "Rail: on",
+            "/theme rail on",
+            None,
+            "Show live activity rail when terminal is wide",
+        ));
+        items.push(entry(
+            "Appearance",
+            "Rail: off",
+            "/theme rail off",
+            None,
+            "Hide live activity rail",
+        ));
 
         // Session & Modes
         for mode in ["auto", "chat", "research", "plan", "execute"] {
@@ -263,6 +277,13 @@ impl CommandPalette {
             "/mcp",
             None,
             "Show configured Model Context Protocol servers",
+        ));
+        items.push(entry(
+            "Tools & Config",
+            "Git changes viewer (Alt+G)",
+            "/changes",
+            Some("Alt+G"),
+            "Browse uncommitted Git status and diffs lazily",
         ));
         items.push(entry(
             "Tools & Config",

@@ -436,6 +436,9 @@ impl RuntimeManager {
         if let Some(density) = change.density {
             state.config.ui.density = density;
         }
+        if let Some(show_rail) = change.show_rail {
+            state.config.ui.show_rail = show_rail;
+        }
         Ok(())
     }
 

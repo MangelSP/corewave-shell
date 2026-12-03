@@ -291,6 +291,13 @@ async fn progress_is_reported_in_order() {
         vec![
             Event::Planning,
             Event::Planned { tasks: 1 },
+            Event::PlanReady {
+                tasks: vec![super::TaskSummary {
+                    id: "t1".into(),
+                    role: Role::Coder,
+                    instruction: "x".into(),
+                }],
+            },
             Event::TaskStarted {
                 id: "t1".into(),
                 role: Role::Coder

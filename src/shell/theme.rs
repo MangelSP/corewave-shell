@@ -214,8 +214,12 @@ impl Theme {
 pub fn describe(ui: &UiConfig) -> String {
     let mut out = String::new();
     out.push_str(&format!(
-        "Current theme: {} (surface={}, style={}, density={})\n\nAvailable presets:\n",
-        ui.theme, ui.surface, ui.card_style, ui.density
+        "Current theme: {} (surface={}, style={}, density={}, rail={})\n\nAvailable presets:\n",
+        ui.theme,
+        ui.surface,
+        ui.card_style,
+        ui.density,
+        if ui.show_rail { "on" } else { "off" }
     ));
     for preset in PRESETS {
         let marker = if preset.name == ui.theme { "*" } else { " " };

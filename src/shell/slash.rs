@@ -111,8 +111,13 @@ pub const COMMANDS: &[CommandInfo] = &[
     ),
     info(
         "theme",
-        "/theme [list | <preset> | surface <transparent|tinted> | style <rounded|float|plain> | density <comfortable|compact>]",
-        "Switch color theme, surface, card style or density",
+        "/theme [list | <preset> | surface <transparent|tinted> | style <rounded|float|plain> | density <comfortable|compact> | rail <on|off>]",
+        "Switch color theme, surface, card style, density or rail",
+    ),
+    info(
+        "changes",
+        "/changes",
+        "Browse uncommitted Git changes (Alt+G)",
     ),
     info(
         "palette",
@@ -186,6 +191,7 @@ pub enum ThemeAction {
     SetSurface(SurfaceMode),
     SetCardStyle(CardStyle),
     SetDensity(UiDensity),
+    SetShowRail(bool),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -232,6 +238,7 @@ pub enum Command {
     Attachments(AttachmentsAction),
     MediaSetup,
     Theme(ThemeAction),
+    Changes,
     Palette,
     Profile(ProfileAction),
     Cancel,
@@ -336,6 +343,7 @@ pub fn parse(line: &str) -> Result<Command, ParseError> {
             _ => Err(ParseError::Usage(usage_of("media"))),
         },
         "theme" => parse_theme(&args),
+        "changes" => no_args(Command::Changes, "changes"),
         "palette" => no_args(Command::Palette, "palette"),
         "profile" => parse_profile(&args),
         "quit" | "exit" => no_args(Command::Quit, "quit"),
@@ -394,6 +402,13 @@ fn parse_theme(args: &[&str]) -> Result<Command, ParseError> {
             .parse::<UiDensity>()
             .map(|d| Command::Theme(ThemeAction::SetDensity(d)))
             .map_err(|e: ParseIdError| ParseError::Invalid(e.to_string())),
+        ["rail", val] => match val.to_ascii_lowercase().as_str() {
+            "on" | "true" => Ok(Command::Theme(ThemeAction::SetShowRail(true))),
+            "off" | "false" => Ok(Command::Theme(ThemeAction::SetShowRail(false))),
+            _ => Err(ParseError::Invalid(format!(
+                "unknown rail value `{val}` (expected: on, off)"
+            ))),
+        },
         [preset] => {
             let lower = preset.to_ascii_lowercase();
             if is_builtin_theme(&lower) {
@@ -755,5 +770,14 @@ mod tests {
             parse("/profile save BadName"),
             Err(ParseError::Invalid(_))
         ));
+        assert_eq!(parse("/changes"), Ok(Command::Changes));
+        assert_eq!(
+            parse("/theme rail off"),
+            Ok(Command::Theme(ThemeAction::SetShowRail(false)))
+        );
+        assert_eq!(
+            parse("/theme rail on"),
+            Ok(Command::Theme(ThemeAction::SetShowRail(true)))
+        );
     }
 }

@@ -9,6 +9,7 @@ use tokio::sync::mpsc::{self, UnboundedSender};
 use tokio::task::JoinHandle;
 
 use super::app::{DetectMode, Effect, Msg, ShellContext, Snapshot};
+use super::changes;
 use super::login::Submission;
 use super::slash::{AttachTarget, AttachmentsAction};
 use crate::config::store::{self, KeyUpdate};
@@ -272,6 +273,18 @@ impl Runner {
                         Err(error) => send(&sender, Msg::Failure(error.to_string())),
                     }
                     send_snapshot(&runtime, &sender).await;
+                });
+            }
+            Effect::LoadGitChanges => {
+                tokio::spawn(async move {
+                    let result = changes::load_status(&ctx.cwd).await;
+                    send(&sender, Msg::GitChangesLoaded(result));
+                });
+            }
+            Effect::LoadGitDiff { path, untracked } => {
+                tokio::spawn(async move {
+                    let result = changes::load_diff(&ctx.cwd, &path, untracked).await;
+                    send(&sender, Msg::GitDiffLoaded { path, result });
                 });
             }
         }

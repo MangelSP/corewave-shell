@@ -9,6 +9,7 @@
 //! The loop in [`run`] only moves messages between them.
 
 mod app;
+mod changes;
 mod conversation;
 mod editor;
 mod login;

@@ -64,12 +64,23 @@ pub struct TaskOutcome {
     pub status: TaskStatus,
 }
 
+/// Compact summary of a planned task for live UI progress tracking.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TaskSummary {
+    pub id: String,
+    pub role: Role,
+    pub instruction: String,
+}
+
 /// Progress notifications, so a UI can show what is happening.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Event {
     Planning,
     Planned {
         tasks: usize,
+    },
+    PlanReady {
+        tasks: Vec<TaskSummary>,
     },
     TaskStarted {
         id: String,
@@ -232,6 +243,21 @@ impl Orchestrator {
                 revisions: 0,
             });
         }
+
+        let summaries = plan
+            .tasks
+            .iter()
+            .map(|task| {
+                let first_line = task.instruction.lines().next().unwrap_or("").trim();
+                let short: String = first_line.chars().take(120).collect();
+                TaskSummary {
+                    id: task.id.clone(),
+                    role: task.role,
+                    instruction: short,
+                }
+            })
+            .collect();
+        self.emit(Event::PlanReady { tasks: summaries });
 
         let everything: BTreeSet<String> = plan.tasks.iter().map(|t| t.id.clone()).collect();
         let mut finished = self

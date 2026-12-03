@@ -1636,3 +1636,88 @@ fn gentle_theme_renders_authentic_rgb_palette() {
     assert_eq!(buffer[(0, 0)].bg, Color::Rgb(127, 180, 202));
     assert_eq!(buffer[(99, 23)].bg, Color::Rgb(6, 8, 15));
 }
+
+// --- Feature 5.4-C: Live Activity Rail & Lazy Git Changes Viewer ----------
+
+#[test]
+fn activity_rail_renders_live_tasks_on_wide_terminal_and_hides_when_disabled() {
+    let mut app = app();
+    app.update(Msg::Progress(orchestrator::Event::Planning));
+    app.update(Msg::Progress(orchestrator::Event::PlanReady {
+        tasks: vec![
+            orchestrator::TaskSummary {
+                id: "t1".into(),
+                role: Role::Coder,
+                instruction: "Write theme module".into(),
+            },
+            orchestrator::TaskSummary {
+                id: "t2".into(),
+                role: Role::QaTester,
+                instruction: "Add unit tests".into(),
+            },
+        ],
+    }));
+    app.update(Msg::Progress(orchestrator::Event::TaskStarted {
+        id: "t1".into(),
+        role: Role::Coder,
+    }));
+    app.update(Msg::Progress(orchestrator::Event::TaskFinished {
+        id: "t1".into(),
+        success: true,
+    }));
+
+    let wide = screen(&mut app, 110, 24);
+    assert!(wide.contains("Activity"), "{wide}");
+    assert!(wide.contains("✓ [coder] t1"), "{wide}");
+    assert!(wide.contains("○ [qa] t2"), "{wide}");
+
+    let narrow = screen(&mut app, 80, 24);
+    assert!(!narrow.contains("Activity"), "{narrow}");
+
+    send(&mut app, "/theme rail off");
+    let wide_off = screen(&mut app, 110, 24);
+    assert!(!wide_off.contains("Activity"), "{wide_off}");
+}
+
+#[test]
+fn alt_g_and_changes_command_open_viewer_and_render_diff() {
+    let mut app = app();
+    let effects = press(&mut app, alt(KeyCode::Char('g')));
+    assert_eq!(effects, vec![Effect::LoadGitChanges]);
+    assert!(matches!(app.mode, Mode::Changes(_)));
+
+    let diff_effects = app.update(Msg::GitChangesLoaded(Ok(vec![
+        super::changes::ChangeEntry {
+            status: "M".into(),
+            path: "src/main.rs".into(),
+            untracked: false,
+        },
+    ])));
+    assert_eq!(
+        diff_effects,
+        vec![Effect::LoadGitDiff {
+            path: "src/main.rs".into(),
+            untracked: false,
+        }]
+    );
+
+    app.update(Msg::GitDiffLoaded {
+        path: "src/main.rs".into(),
+        result: Ok(vec![
+            "@@ -1,2 +1,3 @@".into(),
+            "-old line".into(),
+            "+new line".into(),
+        ]),
+    });
+    let rendered = screen(&mut app, 100, 24);
+    assert!(rendered.contains("Git Changes (Alt+G)"), "{rendered}");
+    assert!(rendered.contains("src/main.rs"), "{rendered}");
+    assert!(rendered.contains("+new line"), "{rendered}");
+
+    press(&mut app, key(KeyCode::Esc));
+    assert!(matches!(app.mode, Mode::Chat));
+
+    let cmd_effects = send(&mut app, "/changes");
+    assert_eq!(cmd_effects, vec![Effect::LoadGitChanges]);
+    assert!(matches!(app.mode, Mode::Changes(_)));
+}

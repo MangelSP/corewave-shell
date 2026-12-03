@@ -165,6 +165,7 @@ pub struct UiUpdate {
     pub surface: Option<SurfaceMode>,
     pub card_style: Option<CardStyle>,
     pub density: Option<UiDensity>,
+    pub show_rail: Option<bool>,
 }
 
 /// Updates `[ui]` in the file at `path`, preserving user comments and
@@ -183,6 +184,9 @@ pub fn set_ui(path: &Path, change: &UiUpdate) -> Result<(), ConfigError> {
         }
         if let Some(density) = change.density {
             set_string(ui, "density", density.as_str());
+        }
+        if let Some(show_rail) = change.show_rail {
+            set_value(ui, "show_rail", toml_edit::Value::from(show_rail));
         }
         Ok(())
     })

@@ -8,7 +8,8 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Clear, Paragraph};
 use unicode_width::UnicodeWidthStr;
 
-use super::app::{App, ConfirmModal, Entry, Kind, Mode};
+use super::app::{App, ConfirmModal, Entry, Kind, LiveTaskState, Mode};
+use super::changes::ChangesViewer;
 use super::editor::ConfigEditor;
 use super::login::{LoginWizard, Method, Step};
 use super::palette::CommandPalette;
@@ -51,6 +52,9 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
         }
         Mode::Confirm(modal) => {
             draw_confirm(frame, modal, body, &theme, &ui_cfg);
+        }
+        Mode::Changes(viewer) => {
+            draw_changes(frame, viewer, body, &theme, &ui_cfg);
         }
     }
     draw_status(frame, app, status, &theme);
@@ -129,6 +133,17 @@ fn shorten_home(path: &std::path::Path) -> String {
 // --- chat ---------------------------------------------------------------
 
 fn draw_chat(frame: &mut Frame, app: &mut App, body: Rect, theme: &Theme, ui_cfg: &UiConfig) {
+    let show_rail =
+        ui_cfg.show_rail && body.width >= 100 && (!app.live_tasks.is_empty() || app.busy.is_some());
+    let chat_area = if show_rail {
+        let [left, right] =
+            Layout::horizontal([Constraint::Min(50), Constraint::Length(34)]).areas(body);
+        draw_rail(frame, app, right, theme, ui_cfg);
+        left
+    } else {
+        body
+    };
+
     let input_lines = u16::try_from(app.input.lines().len())
         .unwrap_or(MAX_INPUT_LINES)
         .clamp(1, MAX_INPUT_LINES);
@@ -141,7 +156,7 @@ fn draw_chat(frame: &mut Frame, app: &mut App, body: Rect, theme: &Theme, ui_cfg
         Constraint::Min(1),
         Constraint::Length(input_lines + border_rows),
     ])
-    .areas(body);
+    .areas(chat_area);
 
     draw_transcript(frame, app, transcript, theme, ui_cfg.density);
 
@@ -716,6 +731,193 @@ fn draw_confirm(
     frame.render_widget(Paragraph::new(lines), inner);
 }
 
+// --- activity rail & /changes -------------------------------------------
+
+fn draw_rail(frame: &mut Frame, app: &App, area: Rect, theme: &Theme, ui_cfg: &UiConfig) {
+    let block = theme
+        .panel_block(ui_cfg.card_style, ui_cfg.surface, theme.border_muted)
+        .title(" Activity ");
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    if inner.height == 0 || inner.width < 4 {
+        return;
+    }
+
+    let mut lines: Vec<Line> = Vec::new();
+    let max_w = usize::from(inner.width);
+    if let Some(phase) = &app.phase_label {
+        let icon = if app.is_busy() {
+            SPINNER[app.spinner % SPINNER.len()]
+        } else {
+            "•"
+        };
+        lines.push(Line::from(Span::styled(
+            truncate(&format!("{icon} {phase}"), max_w),
+            Style::new().fg(theme.warn).bold(),
+        )));
+        lines.push(Line::default());
+    } else if let Some(busy) = &app.busy {
+        let icon = SPINNER[app.spinner % SPINNER.len()];
+        lines.push(Line::from(Span::styled(
+            truncate(&format!("{icon} {}", busy.label), max_w),
+            Style::new().fg(theme.warn).bold(),
+        )));
+        lines.push(Line::default());
+    }
+
+    if app.live_tasks.is_empty() {
+        lines.push(Line::from(Span::styled(
+            "Waiting for plan...",
+            theme.dim_style(),
+        )));
+    } else {
+        for task in &app.live_tasks {
+            let (icon, color) = match task.state {
+                LiveTaskState::Pending => ("○", theme.dim),
+                LiveTaskState::Running => (SPINNER[app.spinner % SPINNER.len()], theme.warn),
+                LiveTaskState::Done => ("✓", theme.ok),
+                LiveTaskState::Failed => ("✗", theme.err),
+            };
+            let role = short_role(task.role);
+            let header = format!("{icon} [{role}] {}", task.id);
+            lines.push(Line::from(Span::styled(
+                truncate(&header, max_w),
+                Style::new().fg(color).bold(),
+            )));
+            if !task.instruction.is_empty() {
+                lines.push(Line::from(Span::styled(
+                    format!("  {}", truncate(&task.instruction, max_w.saturating_sub(2))),
+                    theme.dim_style(),
+                )));
+            }
+        }
+    }
+
+    frame.render_widget(Paragraph::new(lines), inner);
+}
+
+fn draw_changes(
+    frame: &mut Frame,
+    viewer: &ChangesViewer,
+    body: Rect,
+    theme: &Theme,
+    ui_cfg: &UiConfig,
+) {
+    let [list_area, diff_area] = if body.width < 60 {
+        Layout::vertical([Constraint::Percentage(35), Constraint::Percentage(65)]).areas(body)
+    } else {
+        Layout::horizontal([Constraint::Percentage(34), Constraint::Percentage(66)]).areas(body)
+    };
+
+    let list_block = theme
+        .panel_block(ui_cfg.card_style, ui_cfg.surface, theme.border)
+        .title(" Git Changes (Alt+G) ");
+    let list_inner = list_block.inner(list_area);
+    frame.render_widget(list_block, list_area);
+
+    if viewer.loading {
+        frame.render_widget(
+            Paragraph::new(Span::styled("Loading git status...", theme.dim_style())),
+            list_inner,
+        );
+    } else if let Some(err) = &viewer.error {
+        frame.render_widget(
+            Paragraph::new(Span::styled(err.clone(), Style::new().fg(theme.err)))
+                .wrap(ratatui::widgets::Wrap { trim: true }),
+            list_inner,
+        );
+    } else if viewer.entries.is_empty() {
+        frame.render_widget(
+            Paragraph::new(Span::styled("Working tree is clean.", theme.dim_style())),
+            list_inner,
+        );
+    } else {
+        let height = usize::from(list_inner.height);
+        let selected = viewer.selected.min(viewer.entries.len() - 1);
+        let start = if selected >= height && height > 0 {
+            selected + 1 - height
+        } else {
+            0
+        };
+        let end = (start + height).min(viewer.entries.len());
+        let max_w = usize::from(list_inner.width);
+        let rows: Vec<Line> = viewer.entries[start..end]
+            .iter()
+            .enumerate()
+            .map(|(offset, entry)| {
+                let is_selected = start + offset == selected;
+                let badge_color = if entry.untracked || entry.status == "A" {
+                    theme.ok
+                } else if entry.status == "D" {
+                    theme.err
+                } else {
+                    theme.warn
+                };
+                if is_selected {
+                    let style = Style::new().fg(theme.accent_fg).bg(theme.accent).bold();
+                    Line::from(Span::styled(
+                        truncate(&format!("▸ {:<2} {}", entry.status, entry.path), max_w),
+                        style,
+                    ))
+                } else {
+                    Line::from(vec![
+                        Span::styled(
+                            format!("  {:<2} ", entry.status),
+                            Style::new().fg(badge_color),
+                        ),
+                        Span::styled(
+                            truncate(&entry.path, max_w.saturating_sub(5)),
+                            Style::new().fg(theme.text),
+                        ),
+                    ])
+                }
+            })
+            .collect();
+        frame.render_widget(Paragraph::new(rows), list_inner);
+    }
+
+    let diff_title = viewer
+        .diff_path
+        .as_deref()
+        .map_or_else(|| " Diff ".to_owned(), |p| format!(" {p} "));
+    let diff_block = theme
+        .panel_block(ui_cfg.card_style, ui_cfg.surface, theme.border_muted)
+        .title(diff_title);
+    let diff_inner = diff_block.inner(diff_area);
+    frame.render_widget(diff_block, diff_area);
+
+    if !viewer.diff_lines.is_empty() && diff_inner.height > 0 {
+        let height = usize::from(diff_inner.height);
+        let start = viewer
+            .diff_scroll
+            .min(viewer.diff_lines.len().saturating_sub(1));
+        let end = (start + height).min(viewer.diff_lines.len());
+        let max_w = usize::from(diff_inner.width);
+        let lines: Vec<Line> = viewer.diff_lines[start..end]
+            .iter()
+            .map(|line| {
+                let style = if line.starts_with("+++")
+                    || line.starts_with("---")
+                    || line.starts_with("diff ")
+                    || line.starts_with("index ")
+                {
+                    theme.dim_style()
+                } else if line.starts_with("@@") {
+                    Style::new().fg(theme.accent).bold()
+                } else if line.starts_with('+') {
+                    Style::new().fg(theme.ok)
+                } else if line.starts_with('-') {
+                    Style::new().fg(theme.err)
+                } else {
+                    Style::new().fg(theme.text)
+                };
+                Line::from(Span::styled(truncate(line, max_w), style))
+            })
+            .collect();
+        frame.render_widget(Paragraph::new(lines), diff_inner);
+    }
+}
+
 // --- status line ----------------------------------------------------------
 
 fn draw_status(frame: &mut Frame, app: &App, area: Rect, theme: &Theme) {
@@ -735,7 +937,7 @@ fn draw_status(frame: &mut Frame, app: &App, area: Rect, theme: &Theme) {
                 Style::new().fg(theme.warn),
             )),
             None => Line::from(Span::styled(
-                " Enter send  Ctrl+J new line  Ctrl+P palette  / commands  PgUp/PgDn scroll",
+                " Enter send  Ctrl+P palette  Alt+G changes  / commands  PgUp/PgDn scroll",
                 theme.dim_style(),
             )),
         },
@@ -774,6 +976,10 @@ fn draw_status(frame: &mut Frame, app: &App, area: Rect, theme: &Theme) {
         )),
         Mode::Confirm(_) => Line::from(Span::styled(
             " Left/Right or y/n choose  Enter confirm  Esc cancel",
+            theme.dim_style(),
+        )),
+        Mode::Changes(_) => Line::from(Span::styled(
+            " Up/Down files  PgUp/PgDn scroll diff  r refresh  Esc close",
             theme.dim_style(),
         )),
     };
