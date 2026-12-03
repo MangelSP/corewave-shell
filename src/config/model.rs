@@ -1,0 +1,448 @@
+//! Typed configuration schema: defaults, normalization and validation.
+
+use std::collections::BTreeMap;
+use std::fmt;
+use std::path::PathBuf;
+use std::str::FromStr;
+
+use serde::{Deserialize, Serialize};
+
+use super::secret::{REDACTED, Secret};
+
+/// Model used by the orchestrator unless the user changes it.
+pub const DEFAULT_ORCHESTRATOR_MODEL: &str = "claude-opus-5-5";
+
+/// Every AI backend `cwsh` knows how to talk to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProviderId {
+    Anthropic,
+    Deepseek,
+    Openai,
+    Gemini,
+    Junie,
+    Ollama,
+}
+
+impl ProviderId {
+    pub const ALL: [ProviderId; 6] = [
+        Self::Anthropic,
+        Self::Deepseek,
+        Self::Openai,
+        Self::Gemini,
+        Self::Junie,
+        Self::Ollama,
+    ];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Anthropic => "anthropic",
+            Self::Deepseek => "deepseek",
+            Self::Openai => "openai",
+            Self::Gemini => "gemini",
+            Self::Junie => "junie",
+            Self::Ollama => "ollama",
+        }
+    }
+
+    /// True for HTTP providers that authenticate with an API key.
+    pub fn uses_api_key(self) -> bool {
+        matches!(
+            self,
+            Self::Anthropic | Self::Deepseek | Self::Openai | Self::Gemini
+        )
+    }
+}
+
+impl fmt::Display for ProviderId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.pad(self.as_str())
+    }
+}
+
+/// A provider or role name that does not exist.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("unknown {kind} `{input}` (expected one of: {expected})")]
+pub struct ParseIdError {
+    kind: &'static str,
+    input: String,
+    expected: String,
+}
+
+impl FromStr for ProviderId {
+    type Err = ParseIdError;
+
+    fn from_str(input: &str) -> Result<Self, Self::Err> {
+        Self::ALL
+            .into_iter()
+            .find(|id| id.as_str() == input)
+            .ok_or_else(|| ParseIdError {
+                kind: "provider",
+                input: input.to_owned(),
+                expected: Self::ALL.map(Self::as_str).join(", "),
+            })
+    }
+}
+
+/// A job the orchestrator can hand to a swappable subagent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Role {
+    Coder,
+    Architect,
+    BlenderScript,
+    QaTester,
+    LocalBg,
+}
+
+impl Role {
+    pub const ALL: [Role; 5] = [
+        Self::Coder,
+        Self::Architect,
+        Self::BlenderScript,
+        Self::QaTester,
+        Self::LocalBg,
+    ];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Coder => "coder",
+            Self::Architect => "architect",
+            Self::BlenderScript => "blender_script",
+            Self::QaTester => "qa_tester",
+            Self::LocalBg => "local_bg",
+        }
+    }
+}
+
+impl fmt::Display for Role {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.pad(self.as_str())
+    }
+}
+
+impl FromStr for Role {
+    type Err = ParseIdError;
+
+    fn from_str(input: &str) -> Result<Self, Self::Err> {
+        Self::ALL
+            .into_iter()
+            .find(|role| role.as_str() == input)
+            .ok_or_else(|| ParseIdError {
+                kind: "role",
+                input: input.to_owned(),
+                expected: Self::ALL.map(Self::as_str).join(", "),
+            })
+    }
+}
+
+/// The principal orchestrator. Its provider is always Anthropic by design,
+/// so only the model and the fallback policy are configurable.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct OrchestratorConfig {
+    pub model: String,
+    /// Allow Anthropic models to also serve worker roles (spends the
+    /// subscription quota the shell is meant to protect). Off by default.
+    pub allow_fallback: bool,
+}
+
+impl Default for OrchestratorConfig {
+    fn default() -> Self {
+        Self {
+            model: DEFAULT_ORCHESTRATOR_MODEL.to_owned(),
+            allow_fallback: false,
+        }
+    }
+}
+
+/// Connection settings for one provider. Unused fields are simply omitted.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ProviderConfig {
+    pub enabled: bool,
+    /// Key stored in the config file. Prefer `api_key_env` when possible.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub api_key: Option<Secret>,
+    /// Name of an environment variable holding the key.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub api_key_env: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub base_url: Option<String>,
+    /// Executable for subprocess providers (`junie`) or local runtimes.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub command: Option<String>,
+    /// Maximum simultaneous requests (local models use 1).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_concurrency: Option<usize>,
+}
+
+impl ProviderConfig {
+    /// Inline key first, then the environment variable. Empty values count as
+    /// missing.
+    pub fn resolve_api_key(&self) -> Option<Secret> {
+        if let Some(key) = self.api_key.as_ref().filter(|key| !key.is_empty()) {
+            return Some(key.clone());
+        }
+        let name = self.api_key_env.as_deref()?;
+        std::env::var(name)
+            .ok()
+            .map(Secret::new)
+            .filter(|key| !key.is_empty())
+    }
+}
+
+/// Which provider and model currently serve a role.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RoleAssignment {
+    pub provider: ProviderId,
+    pub model: String,
+}
+
+impl RoleAssignment {
+    fn new(provider: ProviderId, model: &str) -> Self {
+        Self {
+            provider,
+            model: model.to_owned(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct SkillsConfig {
+    /// Overrides the default `<config dir>/skills`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dir: Option<PathBuf>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ModsConfig {
+    /// Overrides the default `<config dir>/mods`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dir: Option<PathBuf>,
+    /// Per-mod switch toggled by `/mods toggle`. Missing means disabled.
+    pub enabled: BTreeMap<String, bool>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct McpServerConfig {
+    pub enabled: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub command: Option<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub args: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct McpConfig {
+    pub servers: BTreeMap<String, McpServerConfig>,
+}
+
+/// The full, merged configuration.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Config {
+    pub orchestrator: OrchestratorConfig,
+    pub providers: BTreeMap<ProviderId, ProviderConfig>,
+    pub roles: BTreeMap<Role, RoleAssignment>,
+    pub skills: SkillsConfig,
+    pub mods: ModsConfig,
+    pub mcp: McpConfig,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            orchestrator: OrchestratorConfig::default(),
+            providers: default_providers(),
+            roles: default_roles(),
+            skills: SkillsConfig::default(),
+            mods: ModsConfig::default(),
+            mcp: McpConfig::default(),
+        }
+    }
+}
+
+fn default_providers() -> BTreeMap<ProviderId, ProviderConfig> {
+    let api = |env: &str, url: &str, enabled: bool| ProviderConfig {
+        enabled,
+        api_key_env: Some(env.to_owned()),
+        base_url: Some(url.to_owned()),
+        ..ProviderConfig::default()
+    };
+    BTreeMap::from([
+        (
+            ProviderId::Anthropic,
+            api("ANTHROPIC_API_KEY", "https://api.anthropic.com", true),
+        ),
+        (
+            ProviderId::Deepseek,
+            api("DEEPSEEK_API_KEY", "https://api.deepseek.com", false),
+        ),
+        (
+            ProviderId::Openai,
+            api("OPENAI_API_KEY", "https://api.openai.com/v1", false),
+        ),
+        (
+            ProviderId::Gemini,
+            api(
+                "GEMINI_API_KEY",
+                "https://generativelanguage.googleapis.com/v1beta/openai",
+                false,
+            ),
+        ),
+        (
+            ProviderId::Junie,
+            ProviderConfig {
+                command: Some("junie".to_owned()),
+                ..ProviderConfig::default()
+            },
+        ),
+        (
+            ProviderId::Ollama,
+            ProviderConfig {
+                base_url: Some("http://localhost:11434".to_owned()),
+                command: Some("ollama".to_owned()),
+                max_concurrency: Some(1),
+                ..ProviderConfig::default()
+            },
+        ),
+    ])
+}
+
+fn default_roles() -> BTreeMap<Role, RoleAssignment> {
+    BTreeMap::from([
+        (
+            Role::Coder,
+            RoleAssignment::new(ProviderId::Deepseek, "deepseek-chat"),
+        ),
+        (
+            Role::Architect,
+            RoleAssignment::new(ProviderId::Deepseek, "deepseek-reasoner"),
+        ),
+        (
+            Role::BlenderScript,
+            RoleAssignment::new(ProviderId::Junie, "default"),
+        ),
+        (
+            Role::QaTester,
+            RoleAssignment::new(ProviderId::Openai, "gpt-4o"),
+        ),
+        (
+            Role::LocalBg,
+            RoleAssignment::new(ProviderId::Ollama, "qwen2.5-coder"),
+        ),
+    ])
+}
+
+impl Config {
+    /// Fills in any provider or role the user's file leaves out, so the rest
+    /// of the program can index them without handling absence.
+    pub fn normalize(&mut self) {
+        for (id, provider) in default_providers() {
+            self.providers.entry(id).or_insert(provider);
+        }
+        for (role, assignment) in default_roles() {
+            self.roles.entry(role).or_insert(assignment);
+        }
+    }
+
+    /// Hard errors. Returns every problem found, not just the first.
+    pub fn validate(&self) -> Result<(), Vec<String>> {
+        let mut problems = Vec::new();
+
+        if self.orchestrator.model.trim().is_empty() {
+            problems.push("orchestrator.model must not be empty".to_owned());
+        }
+
+        for (id, provider) in &self.providers {
+            if provider.max_concurrency == Some(0) {
+                problems.push(format!("providers.{id}.max_concurrency must be at least 1"));
+            }
+        }
+
+        for (role, assignment) in &self.roles {
+            if assignment.model.trim().is_empty() {
+                problems.push(format!("roles.{role}.model must not be empty"));
+            }
+            if assignment.provider == ProviderId::Anthropic && !self.orchestrator.allow_fallback {
+                problems.push(format!(
+                    "roles.{role} uses anthropic, which is reserved for the orchestrator; \
+                     set orchestrator.allow_fallback = true to allow it"
+                ));
+            }
+        }
+
+        if problems.is_empty() {
+            Ok(())
+        } else {
+            Err(problems)
+        }
+    }
+
+    /// Non-fatal issues worth showing the user (`cwsh config check`).
+    pub fn warnings(&self) -> Vec<String> {
+        let mut warnings = Vec::new();
+
+        if let Some(anthropic) = self.providers.get(&ProviderId::Anthropic)
+            && !anthropic.enabled
+        {
+            warnings.push("providers.anthropic is disabled; the orchestrator cannot run".into());
+        }
+
+        for (id, provider) in &self.providers {
+            if provider.enabled && id.uses_api_key() && provider.resolve_api_key().is_none() {
+                warnings.push(format!(
+                    "providers.{id} is enabled but no API key was found (run /login or set the env var)"
+                ));
+            }
+        }
+
+        for (role, assignment) in &self.roles {
+            let enabled = self
+                .providers
+                .get(&assignment.provider)
+                .is_some_and(|provider| provider.enabled);
+            if !enabled {
+                warnings.push(format!(
+                    "roles.{role} points to provider `{}`, which is disabled",
+                    assignment.provider
+                ));
+            }
+        }
+
+        warnings
+    }
+
+    /// A copy that is safe to print: inline API keys are masked.
+    pub fn redacted(&self) -> Self {
+        let mut copy = self.clone();
+        for provider in copy.providers.values_mut() {
+            if provider.api_key.as_ref().is_some_and(|key| !key.is_empty()) {
+                provider.api_key = Some(Secret::new(REDACTED));
+            }
+        }
+        copy
+    }
+
+    /// Applies a trusted-by-construction project overlay (roles only).
+    pub fn apply_overlay(&mut self, overlay: ProjectOverlay) {
+        self.roles.extend(overlay.roles);
+    }
+}
+
+/// What a per-project `.corewave.toml` may change.
+///
+/// Deliberately limited to `roles`: a repository you just cloned must not be
+/// able to redirect `base_url`, add MCP commands or read your API keys.
+/// `deny_unknown_fields` turns any other section into a clear error.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ProjectOverlay {
+    pub roles: BTreeMap<Role, RoleAssignment>,
+}

@@ -1,0 +1,40 @@
+[package]
+name = "corewave-shell"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+description = "Interactive terminal shell that orchestrates multiple AIs, with Claude Opus as the principal orchestrator"
+license = "MIT"
+readme = "README.md"
+keywords = ["ai", "cli", "tui", "orchestrator", "shell"]
+categories = ["command-line-utilities"]
+
+[[bin]]
+name = "cwsh"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1.0.105"
+async-trait = "0.1.92"
+clap = { version = "4.6.10", features = ["derive"] }
+dirs = "7.0.0"
+ratatui = "0.30.2"
+ratatui-textarea = "0.9.5"
+reqwest = { version = "0.13.5", default-features = false, features = ["json", "rustls", "http2"] }
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+thiserror = "2.0.21"
+tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "sync", "time", "process", "io-util", "net"] }
+toml = "1.2.3"
+toml_edit = "0.25.21"
+unicode-width = "0.2"
+
+[dev-dependencies]
+tempfile = "3.27.0"
+tokio = { version = "1.54.1", features = ["test-util"] }
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
