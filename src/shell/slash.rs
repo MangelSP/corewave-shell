@@ -1,0 +1,408 @@
+//! Slash commands: what the user can type after `/`.
+
+use thiserror::Error;
+
+use crate::config::{ParseIdError, ProviderId, Role};
+
+/// One line of `/help` and one entry of the completion popup.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CommandInfo {
+    pub name: &'static str,
+    pub usage: &'static str,
+    pub summary: &'static str,
+}
+
+const fn info(name: &'static str, usage: &'static str, summary: &'static str) -> CommandInfo {
+    CommandInfo {
+        name,
+        usage,
+        summary,
+    }
+}
+
+pub const COMMANDS: &[CommandInfo] = &[
+    info("help", "/help", "List the commands"),
+    info(
+        "login",
+        "/login",
+        "Connect a provider: store its API key or point to an env var",
+    ),
+    info(
+        "config",
+        "/config [show|path|edit]",
+        "Show the configuration, or edit it here",
+    ),
+    info(
+        "model",
+        "/model [name]",
+        "Show the models in use, or set the orchestrator's model",
+    ),
+    info(
+        "swap",
+        "/swap <role> <provider> <model>",
+        "Hot-swap the subagent for a role",
+    ),
+    info(
+        "clear",
+        "/clear",
+        "Clear the screen and forget the conversation",
+    ),
+    info(
+        "compact",
+        "/compact",
+        "Have Opus summarize the conversation to save tokens",
+    ),
+    info(
+        "context",
+        "/context",
+        "How much conversation is sent along with each goal",
+    ),
+    info("cost", "/cost", "Calls and tokens spent per provider"),
+    info(
+        "skills",
+        "/skills [run <name> [args]]",
+        "List skills, or run one as a goal",
+    ),
+    info(
+        "mods",
+        "/mods [toggle <name>]",
+        "List mods, or switch one on or off",
+    ),
+    info("mcp", "/mcp", "List configured MCP servers"),
+    info("quit", "/quit", "Leave cwsh"),
+];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConfigAction {
+    /// Where the config lives and what is wrong with it.
+    Summary,
+    /// The effective configuration, keys masked.
+    Show,
+    Path,
+    Edit,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SkillsAction {
+    List,
+    Run { name: String, args: String },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ModsAction {
+    List,
+    Toggle(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Command {
+    Help,
+    Login,
+    Config(ConfigAction),
+    Model(Option<String>),
+    Swap {
+        role: Role,
+        provider: ProviderId,
+        model: String,
+    },
+    Clear,
+    Compact,
+    Context,
+    Cost,
+    Skills(SkillsAction),
+    Mods(ModsAction),
+    Mcp,
+    Quit,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum ParseError {
+    #[error("unknown command `/{0}` (try /help)")]
+    Unknown(String),
+
+    #[error("usage: {0}")]
+    Usage(&'static str),
+
+    #[error("{0}")]
+    Invalid(String),
+}
+
+fn usage_of(name: &str) -> &'static str {
+    COMMANDS
+        .iter()
+        .find(|command| command.name == name)
+        .map_or("/help", |command| command.usage)
+}
+
+/// Parses a line that starts with `/`.
+pub fn parse(line: &str) -> Result<Command, ParseError> {
+    let body = line.trim().trim_start_matches('/');
+    let (name, rest) = match body.split_once(char::is_whitespace) {
+        Some((name, rest)) => (name, rest.trim()),
+        None => (body, ""),
+    };
+    let name = name.to_lowercase();
+    let args: Vec<&str> = rest.split_whitespace().collect();
+
+    let no_args = |command: Command, name: &str| {
+        if args.is_empty() {
+            Ok(command)
+        } else {
+            Err(ParseError::Usage(usage_of(name)))
+        }
+    };
+
+    match name.as_str() {
+        "help" | "?" => no_args(Command::Help, "help"),
+        "login" => no_args(Command::Login, "login"),
+        "clear" => no_args(Command::Clear, "clear"),
+        "compact" => no_args(Command::Compact, "compact"),
+        "context" => no_args(Command::Context, "context"),
+        "cost" => no_args(Command::Cost, "cost"),
+        "skills" => parse_skills(rest),
+        "mods" => match args.as_slice() {
+            [] => Ok(Command::Mods(ModsAction::List)),
+            ["toggle", target] => Ok(Command::Mods(ModsAction::Toggle(checked_name(
+                target, "mod",
+            )?))),
+            _ => Err(ParseError::Usage(usage_of("mods"))),
+        },
+        "mcp" => no_args(Command::Mcp, "mcp"),
+        "quit" | "exit" => no_args(Command::Quit, "quit"),
+        "config" => match args.as_slice() {
+            [] => Ok(Command::Config(ConfigAction::Summary)),
+            ["show"] => Ok(Command::Config(ConfigAction::Show)),
+            ["path"] => Ok(Command::Config(ConfigAction::Path)),
+            ["edit"] => Ok(Command::Config(ConfigAction::Edit)),
+            _ => Err(ParseError::Usage(usage_of("config"))),
+        },
+        "model" => match args.as_slice() {
+            [] => Ok(Command::Model(None)),
+            [model] => Ok(Command::Model(Some((*model).to_owned()))),
+            _ => Err(ParseError::Usage(usage_of("model"))),
+        },
+        "swap" => match args.as_slice() {
+            [role, provider, model] => Ok(Command::Swap {
+                role: role
+                    .parse()
+                    .map_err(|error: ParseIdError| ParseError::Invalid(error.to_string()))?,
+                provider: provider
+                    .parse()
+                    .map_err(|error: ParseIdError| ParseError::Invalid(error.to_string()))?,
+                model: (*model).to_owned(),
+            }),
+            _ => Err(ParseError::Usage(usage_of("swap"))),
+        },
+        other => Err(ParseError::Unknown(other.to_owned())),
+    }
+}
+
+fn parse_skills(rest: &str) -> Result<Command, ParseError> {
+    if rest.is_empty() {
+        return Ok(Command::Skills(SkillsAction::List));
+    }
+    let (word, tail) = rest.split_once(char::is_whitespace).unwrap_or((rest, ""));
+    let tail = tail.trim();
+    if word != "run" || tail.is_empty() {
+        return Err(ParseError::Usage(usage_of("skills")));
+    }
+    // Keep the arguments exactly as typed.
+    let (name, args) = tail.split_once(char::is_whitespace).unwrap_or((tail, ""));
+    Ok(Command::Skills(SkillsAction::Run {
+        name: checked_name(name, "skill")?,
+        args: args.trim().to_owned(),
+    }))
+}
+
+fn checked_name(name: &str, what: &str) -> Result<String, ParseError> {
+    if crate::extension::valid_name(name) {
+        Ok(name.to_owned())
+    } else {
+        Err(ParseError::Invalid(format!(
+            "`{name}` is not a valid {what} name (lowercase letters, digits, `-` and `_`)"
+        )))
+    }
+}
+
+/// Commands whose name starts with what has been typed so far. Empty once the
+/// user has typed a space (they are into the arguments) or when the line is
+/// not a slash command.
+pub fn completions(input: &str) -> Vec<&'static CommandInfo> {
+    let Some(prefix) = input.strip_prefix('/') else {
+        return Vec::new();
+    };
+    if prefix.contains(char::is_whitespace) {
+        return Vec::new();
+    }
+    let prefix = prefix.to_lowercase();
+    COMMANDS
+        .iter()
+        .filter(|command| command.name.starts_with(&prefix))
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_listed_command_is_recognised() {
+        for command in COMMANDS {
+            let line = format!("/{}", command.name);
+            // Some need arguments; none may be reported as unknown.
+            assert!(
+                !matches!(parse(&line), Err(ParseError::Unknown(_))),
+                "{line} should be known"
+            );
+        }
+    }
+
+    #[test]
+    fn parses_swap_with_typed_role_and_provider() {
+        assert_eq!(
+            parse("/swap coder openai gpt-4o"),
+            Ok(Command::Swap {
+                role: Role::Coder,
+                provider: ProviderId::Openai,
+                model: "gpt-4o".into(),
+            })
+        );
+    }
+
+    #[test]
+    fn swap_explains_a_bad_role_or_provider() {
+        let role = parse("/swap boss openai gpt-4o").unwrap_err();
+        assert!(role.to_string().contains("unknown role `boss`"), "{role}");
+
+        let provider = parse("/swap coder acme x").unwrap_err();
+        assert!(
+            provider.to_string().contains("unknown provider"),
+            "{provider}"
+        );
+    }
+
+    #[test]
+    fn swap_needs_all_three_arguments() {
+        assert_eq!(
+            parse("/swap coder openai"),
+            Err(ParseError::Usage("/swap <role> <provider> <model>"))
+        );
+    }
+
+    #[test]
+    fn config_has_four_forms() {
+        assert_eq!(parse("/config"), Ok(Command::Config(ConfigAction::Summary)));
+        assert_eq!(
+            parse("/config edit"),
+            Ok(Command::Config(ConfigAction::Edit))
+        );
+        assert_eq!(
+            parse("/config show"),
+            Ok(Command::Config(ConfigAction::Show))
+        );
+        assert_eq!(
+            parse("/config path"),
+            Ok(Command::Config(ConfigAction::Path))
+        );
+        assert!(matches!(parse("/config nope"), Err(ParseError::Usage(_))));
+    }
+
+    #[test]
+    fn model_with_and_without_a_name() {
+        assert_eq!(parse("/model"), Ok(Command::Model(None)));
+        assert_eq!(
+            parse("/model claude-opus-5-6"),
+            Ok(Command::Model(Some("claude-opus-5-6".into())))
+        );
+        assert!(matches!(parse("/model a b"), Err(ParseError::Usage(_))));
+    }
+
+    #[test]
+    fn skills_list_or_run_with_arguments_kept_as_typed() {
+        assert_eq!(parse("/skills"), Ok(Command::Skills(SkillsAction::List)));
+        assert_eq!(
+            parse("/skills run review"),
+            Ok(Command::Skills(SkillsAction::Run {
+                name: "review".into(),
+                args: String::new()
+            }))
+        );
+        assert_eq!(
+            parse("/skills run review  src/lib.rs   --strict "),
+            Ok(Command::Skills(SkillsAction::Run {
+                name: "review".into(),
+                args: "src/lib.rs   --strict".into()
+            }))
+        );
+    }
+
+    #[test]
+    fn skills_run_needs_a_valid_name() {
+        assert!(matches!(parse("/skills run"), Err(ParseError::Usage(_))));
+        assert!(matches!(
+            parse("/skills go review"),
+            Err(ParseError::Usage(_))
+        ));
+        let error = parse("/skills run ../etc/passwd").unwrap_err();
+        assert!(
+            error.to_string().contains("not a valid skill name"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn mods_list_or_toggle_one() {
+        assert_eq!(parse("/mods"), Ok(Command::Mods(ModsAction::List)));
+        assert_eq!(
+            parse("/mods toggle tests-first"),
+            Ok(Command::Mods(ModsAction::Toggle("tests-first".into())))
+        );
+        assert!(matches!(parse("/mods toggle"), Err(ParseError::Usage(_))));
+        assert!(matches!(
+            parse("/mods toggle a b"),
+            Err(ParseError::Usage(_))
+        ));
+        assert!(matches!(
+            parse("/mods toggle Not_Valid"),
+            Err(ParseError::Invalid(_))
+        ));
+    }
+
+    #[test]
+    fn commands_without_arguments_reject_extras() {
+        assert!(matches!(parse("/clear now"), Err(ParseError::Usage(_))));
+    }
+
+    #[test]
+    fn names_are_case_insensitive_and_have_aliases() {
+        assert_eq!(parse("/HELP"), Ok(Command::Help));
+        assert_eq!(parse("/exit"), Ok(Command::Quit));
+    }
+
+    #[test]
+    fn unknown_commands_say_so() {
+        assert_eq!(
+            parse("/frobnicate"),
+            Err(ParseError::Unknown("frobnicate".into()))
+        );
+        assert_eq!(parse("/"), Err(ParseError::Unknown(String::new())));
+    }
+
+    #[test]
+    fn completions_match_by_prefix() {
+        let names: Vec<_> = completions("/co").iter().map(|c| c.name).collect();
+        assert_eq!(names, ["config", "compact", "context", "cost"]);
+    }
+
+    #[test]
+    fn a_lone_slash_lists_everything() {
+        assert_eq!(completions("/").len(), COMMANDS.len());
+    }
+
+    #[test]
+    fn no_completions_for_plain_text_or_arguments() {
+        assert!(completions("build a thing").is_empty());
+        assert!(completions("/swap co").is_empty());
+        assert!(completions("/zzz").is_empty());
+    }
+}

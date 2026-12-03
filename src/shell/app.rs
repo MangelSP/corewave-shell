@@ -1,0 +1,725 @@
+//! The shell's state and what happens when something occurs.
+//!
+//! [`App::update`] takes a [`Msg`] (a key, a progress event, a finished task)
+//! and returns [`Effect`]s: the things that need I/O. It never touches the
+//! disk, the network or the terminal itself, so the whole shell can be driven
+//! by tests.
+
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+use std::time::Instant;
+
+use ratatui::crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use ratatui::style::Style;
+use ratatui_textarea::TextArea;
+
+use super::conversation::Conversation;
+use super::editor::{self, ConfigEditor};
+use super::login::{self, LoginWizard, Submission};
+use super::slash::{self, Command, CommandInfo, ConfigAction, ModsAction, SkillsAction};
+use super::views;
+use crate::commands::describe;
+use crate::config::{Config, ProviderId, Role};
+use crate::orchestrator::{self, Report};
+use crate::runtime::ProviderUsage;
+
+/// Lines moved by PageUp / PageDown.
+const PAGE: usize = 10;
+
+#[derive(Debug, Clone)]
+pub struct ShellContext {
+    pub global_path: PathBuf,
+    pub cwd: PathBuf,
+    pub project_path: Option<PathBuf>,
+    pub version: &'static str,
+}
+
+/// What the runtime knows right now, copied so the screen can show it
+/// without waiting on a lock.
+#[derive(Debug, Clone)]
+pub struct Snapshot {
+    pub config: Config,
+    pub unavailable: BTreeMap<ProviderId, String>,
+    pub usage: BTreeMap<ProviderId, ProviderUsage>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Kind {
+    User,
+    Assistant,
+    System,
+    Error,
+    /// Live progress of a run. Quieter than the rest.
+    Progress,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Entry {
+    pub kind: Kind,
+    pub text: String,
+}
+
+impl Entry {
+    fn new(kind: Kind, text: impl Into<String>) -> Self {
+        Self {
+            kind,
+            text: text.into(),
+        }
+    }
+
+    pub fn user(text: impl Into<String>) -> Self {
+        Self::new(Kind::User, text)
+    }
+
+    pub fn assistant(text: impl Into<String>) -> Self {
+        Self::new(Kind::Assistant, text)
+    }
+
+    pub fn system(text: impl Into<String>) -> Self {
+        Self::new(Kind::System, text)
+    }
+
+    pub fn error(text: impl Into<String>) -> Self {
+        Self::new(Kind::Error, text)
+    }
+
+    pub fn progress(text: impl Into<String>) -> Self {
+        Self::new(Kind::Progress, text)
+    }
+}
+
+pub enum Mode {
+    Chat,
+    Login(Box<LoginWizard>),
+    Editor(Box<ConfigEditor>),
+}
+
+pub struct Busy {
+    pub label: String,
+    pub since: Instant,
+}
+
+/// Everything that can happen to the shell.
+#[derive(Debug)]
+pub enum Msg {
+    Term(Event),
+    Tick,
+    Progress(orchestrator::Event),
+    Snapshot(Box<Snapshot>),
+    RunFinished(Result<Box<Report>, String>),
+    Compacted(Result<String, String>),
+    EditorLoaded(Result<String, String>),
+    /// `Ok(warning)`: written; the warning says what went wrong applying it.
+    ConfigSaved(Result<Option<String>, String>),
+    /// A skill was read and is ready to be sent as a goal.
+    SkillReady {
+        label: String,
+        prompt: String,
+    },
+    Info(String),
+    Failure(String),
+}
+
+/// Work for the outside world, decided by the app and done by the runner.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Effect {
+    RunGoal {
+        prompt: String,
+    },
+    CancelTask,
+    Swap {
+        role: Role,
+        provider: ProviderId,
+        model: String,
+    },
+    SetOrchestratorModel(String),
+    SaveLogin(Submission),
+    OpenEditor,
+    SaveConfig(String),
+    Compact {
+        history: String,
+    },
+    ListSkills,
+    /// The runner reads the skill and answers with `Msg::SkillReady`.
+    RunSkill {
+        name: String,
+        args: String,
+    },
+    ListMods,
+    ToggleMod(String),
+}
+
+pub struct App {
+    pub ctx: ShellContext,
+    pub config: Config,
+    pub unavailable: BTreeMap<ProviderId, String>,
+    pub usage: BTreeMap<ProviderId, ProviderUsage>,
+    pub mode: Mode,
+    pub transcript: Vec<Entry>,
+    pub input: TextArea<'static>,
+    /// Lines the transcript is scrolled up from the bottom.
+    pub scroll: usize,
+    pub busy: Option<Busy>,
+    pub spinner: usize,
+    pub conversation: Conversation,
+    pub should_quit: bool,
+    /// Which row of the command popup is highlighted.
+    pub completion: usize,
+    history: Vec<String>,
+    history_pos: Option<usize>,
+    history_draft: String,
+    quit_armed: bool,
+    /// The goal being worked on, saved to the conversation when it finishes.
+    pending_goal: Option<String>,
+}
+
+impl App {
+    pub fn new(ctx: ShellContext, snapshot: Snapshot) -> Self {
+        let transcript = views::banner(&snapshot, ctx.version);
+        Self {
+            ctx,
+            config: snapshot.config,
+            unavailable: snapshot.unavailable,
+            usage: snapshot.usage,
+            mode: Mode::Chat,
+            transcript,
+            input: new_input(),
+            scroll: 0,
+            busy: None,
+            spinner: 0,
+            conversation: Conversation::default(),
+            should_quit: false,
+            completion: 0,
+            history: Vec::new(),
+            history_pos: None,
+            history_draft: String::new(),
+            quit_armed: false,
+            pending_goal: None,
+        }
+    }
+
+    /// Starts with the config editor open on a file that would not load.
+    pub fn recovering(ctx: ShellContext, snapshot: Snapshot, text: &str, problem: String) -> Self {
+        let mut app = Self::new(ctx, snapshot);
+        app.transcript.push(Entry::error(
+            "Your config could not be loaded, so the editor is open. Fix it and press Ctrl+S.",
+        ));
+        app.mode = Mode::Editor(Box::new(ConfigEditor::open(
+            app.ctx.global_path.clone(),
+            text,
+            Some(problem),
+        )));
+        app
+    }
+
+    pub fn is_busy(&self) -> bool {
+        self.busy.is_some()
+    }
+
+    /// Commands matching what is typed, while the input is a lone slash word.
+    pub fn completions(&self) -> Vec<&'static CommandInfo> {
+        // While walking through history the arrows belong to the history.
+        if !matches!(self.mode, Mode::Chat) || self.history_pos.is_some() {
+            return Vec::new();
+        }
+        match self.input.lines() {
+            [line] => slash::completions(line),
+            _ => Vec::new(),
+        }
+    }
+
+    pub fn update(&mut self, msg: Msg) -> Vec<Effect> {
+        match msg {
+            Msg::Term(event) => self.on_term(event),
+            Msg::Tick => {
+                self.spinner = self.spinner.wrapping_add(1);
+                Vec::new()
+            }
+            Msg::Progress(event) => {
+                let line = describe(&event, &self.config.orchestrator.model);
+                if let Some(busy) = &mut self.busy {
+                    busy.label.clone_from(&line);
+                }
+                self.push(Entry::progress(line));
+                Vec::new()
+            }
+            Msg::Snapshot(snapshot) => {
+                self.config = snapshot.config;
+                self.unavailable = snapshot.unavailable;
+                self.usage = snapshot.usage;
+                Vec::new()
+            }
+            Msg::RunFinished(result) => self.on_run_finished(result),
+            Msg::Compacted(result) => self.on_compacted(result),
+            Msg::EditorLoaded(result) => {
+                match result {
+                    Ok(text) => {
+                        self.mode = Mode::Editor(Box::new(ConfigEditor::open(
+                            self.ctx.global_path.clone(),
+                            &text,
+                            None,
+                        )));
+                    }
+                    Err(error) => self.push(Entry::error(error)),
+                }
+                Vec::new()
+            }
+            Msg::ConfigSaved(result) => {
+                match result {
+                    Ok(warning) => {
+                        self.mode = Mode::Chat;
+                        self.push(Entry::system(format!(
+                            "Saved {} and applied it.",
+                            self.ctx.global_path.display()
+                        )));
+                        if let Some(warning) = warning {
+                            self.push(Entry::error(warning));
+                        }
+                    }
+                    Err(error) => match &mut self.mode {
+                        Mode::Editor(editor) => editor.save_failed(error),
+                        _ => self.push(Entry::error(error)),
+                    },
+                }
+                Vec::new()
+            }
+            Msg::SkillReady { label, prompt } => self.start_run(label, &prompt),
+            Msg::Info(text) => {
+                self.push(Entry::system(text));
+                Vec::new()
+            }
+            Msg::Failure(text) => {
+                self.push(Entry::error(text));
+                Vec::new()
+            }
+        }
+    }
+
+    fn push(&mut self, entry: Entry) {
+        self.transcript.push(entry);
+    }
+
+    // --- terminal input -------------------------------------------------
+
+    fn on_term(&mut self, event: Event) -> Vec<Effect> {
+        match event {
+            Event::Key(key) if key.kind != KeyEventKind::Release => self.on_key(key),
+            Event::Paste(text) => {
+                self.on_paste(&text);
+                Vec::new()
+            }
+            _ => Vec::new(),
+        }
+    }
+
+    fn on_paste(&mut self, text: &str) {
+        match &mut self.mode {
+            Mode::Chat => {
+                self.input.insert_str(text.replace('\r', ""));
+                self.after_edit();
+            }
+            Mode::Login(wizard) => wizard.paste(text),
+            Mode::Editor(editor) => editor.paste(text),
+        }
+    }
+
+    fn on_key(&mut self, key: KeyEvent) -> Vec<Effect> {
+        match &mut self.mode {
+            Mode::Chat => self.chat_key(key),
+            Mode::Login(wizard) => {
+                let ctrl_c = is_ctrl(&key, 'c');
+                let outcome = if ctrl_c {
+                    login::Outcome::Cancel
+                } else {
+                    wizard.handle_key(key)
+                };
+                self.after_login(outcome)
+            }
+            Mode::Editor(editor) => match editor.handle_key(key) {
+                editor::Outcome::Continue => Vec::new(),
+                editor::Outcome::Save(text) => vec![Effect::SaveConfig(text)],
+                editor::Outcome::Close => {
+                    self.mode = Mode::Chat;
+                    Vec::new()
+                }
+            },
+        }
+    }
+
+    fn after_login(&mut self, outcome: login::Outcome) -> Vec<Effect> {
+        match outcome {
+            login::Outcome::Continue => Vec::new(),
+            login::Outcome::Cancel => {
+                self.mode = Mode::Chat;
+                self.push(Entry::system("Login cancelled."));
+                Vec::new()
+            }
+            login::Outcome::Submit(submission) => {
+                self.mode = Mode::Chat;
+                vec![Effect::SaveLogin(submission)]
+            }
+        }
+    }
+
+    fn chat_key(&mut self, key: KeyEvent) -> Vec<Effect> {
+        if is_ctrl(&key, 'c') {
+            return self.ctrl_c();
+        }
+        if is_ctrl(&key, 'd') && self.input_text().is_empty() {
+            self.should_quit = true;
+            return Vec::new();
+        }
+        self.quit_armed = false;
+
+        // Terminals that do not send Alt+Enter still have this one.
+        if is_ctrl(&key, 'j') {
+            self.input.insert_newline();
+            self.after_edit();
+            return Vec::new();
+        }
+
+        let popup = self.completions();
+        let wants_newline = key
+            .modifiers
+            .intersects(KeyModifiers::ALT | KeyModifiers::SHIFT);
+        let single_line = self.input.lines().len() == 1;
+
+        match key.code {
+            KeyCode::Enter if wants_newline => {
+                self.input.insert_newline();
+                self.after_edit();
+            }
+            KeyCode::Enter => {
+                let selected = popup.get(self.completion.min(popup.len().saturating_sub(1)));
+                if let Some(command) = selected
+                    && self.input_text().trim() != format!("/{}", command.name)
+                {
+                    self.complete(command);
+                    return Vec::new();
+                }
+                return self.submit();
+            }
+            KeyCode::Tab if !popup.is_empty() => {
+                let index = self.completion.min(popup.len() - 1);
+                self.complete(popup[index]);
+            }
+            KeyCode::Up if !popup.is_empty() => {
+                self.completion = self.completion.saturating_sub(1);
+            }
+            KeyCode::Down if !popup.is_empty() => {
+                self.completion = (self.completion + 1).min(popup.len() - 1);
+            }
+            KeyCode::Up if single_line && self.input.cursor().0 == 0 => self.history_back(),
+            KeyCode::Down if single_line && self.history_pos.is_some() => self.history_forward(),
+            KeyCode::PageUp => self.scroll = self.scroll.saturating_add(PAGE),
+            KeyCode::PageDown => self.scroll = self.scroll.saturating_sub(PAGE),
+            KeyCode::Esc => self.scroll = 0,
+            _ => {
+                self.input.input(key);
+                self.after_edit();
+            }
+        }
+        Vec::new()
+    }
+
+    fn ctrl_c(&mut self) -> Vec<Effect> {
+        if self.busy.is_some() {
+            self.busy = None;
+            self.pending_goal = None;
+            self.push(Entry::system(
+                "Cancelled. Calls already made still count toward /cost.",
+            ));
+            return vec![Effect::CancelTask];
+        }
+        if !self.input_text().is_empty() {
+            self.set_input("");
+            self.quit_armed = false;
+        } else if self.quit_armed {
+            self.should_quit = true;
+        } else {
+            self.quit_armed = true;
+            self.push(Entry::system("Press Ctrl+C again to quit (or Ctrl+D)."));
+        }
+        Vec::new()
+    }
+
+    // --- the input box --------------------------------------------------
+
+    fn input_text(&self) -> String {
+        self.input.lines().join("\n")
+    }
+
+    fn set_input(&mut self, text: &str) {
+        self.input = new_input();
+        self.input.insert_str(text);
+        self.after_edit();
+    }
+
+    fn after_edit(&mut self) {
+        self.completion = 0;
+        self.history_pos = None;
+    }
+
+    fn complete(&mut self, command: &CommandInfo) {
+        let takes_arguments = command.usage.len() > command.name.len() + 1;
+        let text = if takes_arguments {
+            format!("/{} ", command.name)
+        } else {
+            format!("/{}", command.name)
+        };
+        self.set_input(&text);
+    }
+
+    fn history_back(&mut self) {
+        if self.history.is_empty() {
+            return;
+        }
+        let position = match self.history_pos {
+            None => {
+                self.history_draft = self.input_text();
+                self.history.len() - 1
+            }
+            Some(position) => position.saturating_sub(1),
+        };
+        self.show_history(position);
+    }
+
+    fn history_forward(&mut self) {
+        match self.history_pos {
+            Some(position) if position + 1 < self.history.len() => self.show_history(position + 1),
+            Some(_) => {
+                let draft = std::mem::take(&mut self.history_draft);
+                self.set_input(&draft);
+            }
+            None => {}
+        }
+    }
+
+    fn show_history(&mut self, position: usize) {
+        let text = self.history[position].clone();
+        self.set_input(&text);
+        self.history_pos = Some(position);
+    }
+
+    fn remember(&mut self, line: &str) {
+        if self.history.last().map(String::as_str) != Some(line) {
+            self.history.push(line.to_owned());
+        }
+    }
+
+    // --- sending ----------------------------------------------------------
+
+    fn submit(&mut self) -> Vec<Effect> {
+        let line = self.input_text().trim().to_owned();
+        if line.is_empty() {
+            return Vec::new();
+        }
+        self.remember(&line);
+        self.set_input("");
+        self.scroll = 0;
+        self.push(Entry::user(line.clone()));
+
+        if line.starts_with('/') {
+            match slash::parse(&line) {
+                Ok(command) => self.run_command(command),
+                Err(error) => {
+                    self.push(Entry::error(error.to_string()));
+                    Vec::new()
+                }
+            }
+        } else {
+            self.start_goal(line)
+        }
+    }
+
+    /// The reason the orchestrator cannot be used, if it cannot.
+    fn orchestrator_problem(&self) -> Option<String> {
+        self.unavailable.get(&ProviderId::Anthropic).map(|reason| {
+            format!("The orchestrator cannot run: {reason}. Use /login to connect Anthropic.")
+        })
+    }
+
+    fn start_goal(&mut self, goal: String) -> Vec<Effect> {
+        let text = goal.clone();
+        self.start_run(goal, &text)
+    }
+
+    /// Sends `text` to the orchestrator. `label` is what the conversation
+    /// remembers about it (the goal as typed, or the skill command).
+    fn start_run(&mut self, label: String, text: &str) -> Vec<Effect> {
+        if self.busy.is_some() {
+            self.push(Entry::system(
+                "Still working on the last goal. Ctrl+C cancels it.",
+            ));
+            return Vec::new();
+        }
+        if let Some(problem) = self.orchestrator_problem() {
+            self.push(Entry::error(problem));
+            return Vec::new();
+        }
+        let prompt = self.conversation.compose(text);
+        self.pending_goal = Some(label);
+        self.busy = Some(Busy {
+            label: "Starting...".to_owned(),
+            since: Instant::now(),
+        });
+        vec![Effect::RunGoal { prompt }]
+    }
+
+    fn on_run_finished(&mut self, result: Result<Box<Report>, String>) -> Vec<Effect> {
+        // A run that was cancelled may still report in; ignore it.
+        let Some(goal) = self.pending_goal.take() else {
+            return Vec::new();
+        };
+        self.busy = None;
+        match result {
+            Ok(report) => {
+                for entry in views::report_entries(&report) {
+                    self.push(entry);
+                }
+                self.conversation.push(goal, report.answer.clone());
+            }
+            Err(error) => self.push(Entry::error(error)),
+        }
+        Vec::new()
+    }
+
+    fn on_compacted(&mut self, result: Result<String, String>) -> Vec<Effect> {
+        if self.busy.take().is_none() {
+            return Vec::new();
+        }
+        match result {
+            Ok(summary) => {
+                let before = self.conversation.context_tokens();
+                self.conversation.compact(summary);
+                let after = self.conversation.context_tokens();
+                self.push(Entry::system(format!(
+                    "Compacted: about {before} tokens became about {after}."
+                )));
+            }
+            Err(error) => self.push(Entry::error(format!("Could not compact: {error}"))),
+        }
+        Vec::new()
+    }
+
+    // --- slash commands -------------------------------------------------
+
+    fn run_command(&mut self, command: Command) -> Vec<Effect> {
+        match command {
+            Command::Help => self.say(views::help()),
+            Command::Login => {
+                self.mode = Mode::Login(Box::new(LoginWizard::new(&self.config)));
+                Vec::new()
+            }
+            Command::Config(action) => self.run_config(action),
+            Command::Model(None) => self.say(views::roles(&self.config, &self.unavailable)),
+            Command::Model(Some(model)) => vec![Effect::SetOrchestratorModel(model)],
+            Command::Swap {
+                role,
+                provider,
+                model,
+            } => vec![Effect::Swap {
+                role,
+                provider,
+                model,
+            }],
+            Command::Clear => {
+                if self.refuse_while_busy("clear") {
+                    return Vec::new();
+                }
+                self.conversation.clear();
+                self.transcript = views::banner(
+                    &Snapshot {
+                        config: self.config.clone(),
+                        unavailable: self.unavailable.clone(),
+                        usage: self.usage.clone(),
+                    },
+                    self.ctx.version,
+                );
+                self.scroll = 0;
+                Vec::new()
+            }
+            Command::Compact => self.start_compact(),
+            Command::Context => self.say(views::context(&self.conversation, &self.usage)),
+            Command::Cost => self.say(views::cost(&self.usage)),
+            Command::Skills(SkillsAction::List) => vec![Effect::ListSkills],
+            Command::Skills(SkillsAction::Run { name, args }) => {
+                // Fail now, not after reading the file, if it cannot run.
+                if self.busy.is_some() {
+                    return self.say("Still working on the last goal. Ctrl+C cancels it.".into());
+                }
+                if let Some(problem) = self.orchestrator_problem() {
+                    self.push(Entry::error(problem));
+                    return Vec::new();
+                }
+                vec![Effect::RunSkill { name, args }]
+            }
+            Command::Mods(ModsAction::List) => vec![Effect::ListMods],
+            Command::Mods(ModsAction::Toggle(name)) => vec![Effect::ToggleMod(name)],
+            Command::Mcp => self.say(views::mcp(&self.config)),
+            Command::Quit => {
+                self.should_quit = true;
+                Vec::new()
+            }
+        }
+    }
+
+    fn say(&mut self, text: String) -> Vec<Effect> {
+        self.push(Entry::system(text));
+        Vec::new()
+    }
+
+    fn run_config(&mut self, action: ConfigAction) -> Vec<Effect> {
+        match action {
+            ConfigAction::Summary => self.say(views::config_summary(
+                &self.config,
+                &self.ctx.global_path,
+                self.ctx.project_path.as_deref(),
+            )),
+            ConfigAction::Show => self.say(views::config_show(&self.config)),
+            ConfigAction::Path => self.say(self.ctx.global_path.display().to_string()),
+            ConfigAction::Edit => vec![Effect::OpenEditor],
+        }
+    }
+
+    fn refuse_while_busy(&mut self, what: &str) -> bool {
+        if self.busy.is_some() {
+            self.push(Entry::system(format!(
+                "Wait for the current work to finish before /{what}, or cancel it with Ctrl+C."
+            )));
+            return true;
+        }
+        false
+    }
+
+    fn start_compact(&mut self) -> Vec<Effect> {
+        if self.refuse_while_busy("compact") {
+            return Vec::new();
+        }
+        if self.conversation.is_empty() {
+            return self.say("Nothing to compact yet.".to_owned());
+        }
+        if let Some(problem) = self.orchestrator_problem() {
+            self.push(Entry::error(problem));
+            return Vec::new();
+        }
+        self.busy = Some(Busy {
+            label: "Summarizing the conversation...".to_owned(),
+            since: Instant::now(),
+        });
+        vec![Effect::Compact {
+            history: self.conversation.full_text(),
+        }]
+    }
+}
+
+fn new_input() -> TextArea<'static> {
+    let mut input = TextArea::default();
+    input.set_cursor_line_style(Style::default());
+    input.set_placeholder_text("Describe a goal, or type / for commands");
+    input
+}
+
+fn is_ctrl(key: &KeyEvent, letter: char) -> bool {
+    key.code == KeyCode::Char(letter) && key.modifiers.contains(KeyModifiers::CONTROL)
+}
