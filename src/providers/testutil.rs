@@ -255,6 +255,7 @@ fn answer(text: String, request: &CompletionRequest) -> Completion {
         usage: Usage {
             input_tokens: 10,
             output_tokens: 5,
+            cost_micro_usd: 0,
         },
         model: request.model.clone(),
     }

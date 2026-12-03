@@ -96,6 +96,8 @@ struct Reply {
     result: String,
     #[serde(default)]
     usage: ReplyUsage,
+    #[serde(default)]
+    total_cost_usd: Option<f64>,
     /// Keyed by the model that answered.
     #[serde(default, rename = "modelUsage")]
     model_usage: BTreeMap<String, IgnoredAny>,
@@ -148,6 +150,7 @@ fn parse(stdout: &str, requested_model: &str) -> Result<Completion, ProviderErro
                 + reply.usage.cache_creation_input_tokens
                 + reply.usage.cache_read_input_tokens,
             output_tokens: reply.usage.output_tokens,
+            cost_micro_usd: reply.total_cost_usd.map(super::usd_to_micro).unwrap_or(0),
         },
         model: reply
             .model_usage
@@ -399,6 +402,18 @@ printf '{"result":"%s"}' "$(pwd -P)""#,
                 .unwrap_err();
 
             assert!(matches!(error, ProviderError::Timeout { .. }));
+        }
+
+        #[test]
+        fn parses_total_cost_usd_into_micro_usd() {
+            let json = r#"{
+                "is_error": false,
+                "result": "ok",
+                "total_cost_usd": 0.012345,
+                "usage": { "input_tokens": 10, "output_tokens": 5 }
+            }"#;
+            let completion = parse(json, "default").unwrap();
+            assert_eq!(completion.usage.cost_micro_usd, 12_345);
         }
     }
 }

@@ -33,7 +33,7 @@ use crate::config::store::{self, Loaded, UiUpdate};
 use crate::config::{Config, ConfigError, ModelProfile, ProviderId, Role, RoleAssignment};
 use crate::providers::{self, Completion, CompletionRequest, Provider, ProviderError};
 
-pub use usage::ProviderUsage;
+pub use usage::{ProviderUsage, format_usd, is_subscription_provider};
 
 use locks::WorkspaceLocks;
 use usage::UsageTracker;
@@ -654,7 +654,9 @@ impl RuntimeManager {
 
         match provider.complete(&request).await {
             Ok(completion) => {
-                self.inner.usage.record_success(id, completion.usage);
+                self.inner
+                    .usage
+                    .record_success(id, &completion.model, completion.usage);
                 Ok(completion)
             }
             Err(error) => {

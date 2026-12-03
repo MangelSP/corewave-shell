@@ -131,6 +131,7 @@ impl Provider for Anthropic {
             usage: Usage {
                 input_tokens: parsed.usage.input_tokens,
                 output_tokens: parsed.usage.output_tokens,
+                cost_micro_usd: 0,
             },
             model: if parsed.model.is_empty() {
                 request.model.clone()

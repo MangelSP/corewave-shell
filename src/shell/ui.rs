@@ -993,19 +993,42 @@ fn draw_status(frame: &mut Frame, app: &App, area: Rect, theme: &Theme) {
         if !app.attachments.is_empty() {
             right.push_str(&format!("  ATTACH:{}", app.attachments.len()));
         }
-        right.push(' ');
+        let mut spans = vec![Span::styled(format!("{right} "), theme.dim_style())];
         if !app.conversation.is_empty() {
-            right = format!(
-                "{right} context ~{} / {} tokens ",
+            let (gauge, pct) = format_ctx_gauge(
                 app.context_tokens(),
-                approx_tokens(app.history_budget_chars(""))
+                approx_tokens(app.history_budget_chars("")),
             );
+            let gauge_color = if pct >= 85 {
+                theme.err
+            } else if pct >= 60 {
+                theme.warn
+            } else {
+                theme.dim
+            };
+            spans.push(Span::styled(
+                format!(" {gauge} "),
+                Style::new().fg(gauge_color),
+            ));
         }
         frame.render_widget(
-            Paragraph::new(Span::styled(right, theme.dim_style())).alignment(Alignment::Right),
+            Paragraph::new(Line::from(spans)).alignment(Alignment::Right),
             area,
         );
     }
+}
+
+pub(super) fn format_ctx_gauge(used: usize, budget: usize) -> (String, u8) {
+    let pct_usize = used
+        .saturating_mul(100)
+        .checked_div(budget)
+        .unwrap_or(0)
+        .min(100);
+    let pct = u8::try_from(pct_usize).unwrap_or(100);
+    let filled = ((usize::from(pct) * 8) + 50) / 100;
+    let filled = filled.min(8);
+    let bar = format!("{}{}", "█".repeat(filled), "░".repeat(8 - filled));
+    (format!("ctx [{bar}] {pct}%"), pct)
 }
 
 #[cfg(test)]

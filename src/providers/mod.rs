@@ -125,11 +125,21 @@ impl CompletionRequest {
     }
 }
 
-/// Token counts as reported by the provider. Zero means "not reported".
+/// Token counts and optional cost as reported by the provider. Zero means "not reported".
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Usage {
     pub input_tokens: u64,
     pub output_tokens: u64,
+    pub cost_micro_usd: u64,
+}
+
+/// Converts a USD float (e.g. `total_cost_usd` from Claude Code) to micro-USD.
+pub fn usd_to_micro(usd: f64) -> u64 {
+    if !usd.is_finite() || usd <= 0.0 {
+        0
+    } else {
+        (usd * 1_000_000.0).round() as u64
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

@@ -597,6 +597,7 @@ fn cost_reports_what_the_providers_counted() {
             failures: 1,
             input_tokens: 1200,
             output_tokens: 345,
+            ..ProviderUsage::default()
         },
     );
     app.update(Msg::Snapshot(Box::new(snap)));
@@ -1720,4 +1721,50 @@ fn alt_g_and_changes_command_open_viewer_and_render_diff() {
     let cmd_effects = send(&mut app, "/changes");
     assert_eq!(cmd_effects, vec![Effect::LoadGitChanges]);
     assert!(matches!(app.mode, Mode::Changes(_)));
+}
+
+// --- Feature 5.4-D: Cost USD, sub pricing & ctx gauge ----------------------
+
+#[test]
+fn cost_displays_sub_tag_and_usd_estimates() {
+    let mut app = app();
+    let mut snap = snapshot();
+    snap.usage.insert(
+        ProviderId::ClaudeCode,
+        ProviderUsage {
+            calls: 1,
+            failures: 0,
+            input_tokens: 1_000,
+            output_tokens: 200,
+            reported_cost_micro_usd: 15_000,
+            estimated_cost_micro_usd: 15_000,
+        },
+    );
+    snap.usage.insert(
+        ProviderId::Deepseek,
+        ProviderUsage {
+            calls: 2,
+            failures: 0,
+            input_tokens: 100_000,
+            output_tokens: 20_000,
+            reported_cost_micro_usd: 0,
+            estimated_cost_micro_usd: 49_000,
+        },
+    );
+    app.update(Msg::Snapshot(Box::new(snap)));
+    send(&mut app, "/cost");
+
+    let text = &last(&app).text;
+    assert!(text.contains("$0.0150 (sub)"), "{text}");
+    assert!(text.contains("~$0.0490"), "{text}");
+}
+
+#[test]
+fn status_bar_shows_ctx_gauge_when_conversation_has_turns() {
+    let mut app = app();
+    app.conversation.push("hello", "world ".repeat(200));
+
+    let rendered = screen(&mut app, 100, 24);
+    assert!(rendered.contains("ctx ["), "{rendered}");
+    assert!(rendered.contains('%'), "{rendered}");
 }
