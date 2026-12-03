@@ -123,12 +123,20 @@ pub fn worker_system(role: Role, mods: &[&Mod]) -> String {
 
 /// The user prompt of one task: its instruction, upstream results, and, on a
 /// redo, the reviewer's feedback.
-pub fn task_prompt(task: &Task, upstream: &[(String, String)], rework: Option<&str>) -> String {
+///
+/// Each upstream result is cut to `limit` characters, which the caller sizes to
+/// the window of the model that will read it.
+pub fn task_prompt(
+    task: &Task,
+    upstream: &[(String, String)],
+    rework: Option<&str>,
+    limit: usize,
+) -> String {
     let mut prompt = task.instruction.clone();
     for (id, output) in upstream {
         prompt.push_str(&format!(
             "\n\n<result task=\"{id}\">\n{}\n</result>",
-            truncate(output, MAX_FORWARDED)
+            truncate(output, limit)
         ));
     }
     if let Some(feedback) = rework {
@@ -138,7 +146,12 @@ pub fn task_prompt(task: &Task, upstream: &[(String, String)], rework: Option<&s
     prompt
 }
 
-pub fn review_request(goal: &str, plan: &Plan, outcomes: &BTreeMap<String, TaskOutcome>) -> String {
+pub fn review_request(
+    goal: &str,
+    plan: &Plan,
+    outcomes: &BTreeMap<String, TaskOutcome>,
+    limit: usize,
+) -> String {
     let mut text = format!("User goal:\n{goal}\n\nPlan: {}\n", plan.summary);
     for task in &plan.tasks {
         text.push_str(&format!(
@@ -149,7 +162,7 @@ pub fn review_request(goal: &str, plan: &Plan, outcomes: &BTreeMap<String, TaskO
             Some(TaskStatus::Done { output }) => text.push_str(&format!(
                 "<result task=\"{}\">\n{}\n</result>\n",
                 task.id,
-                truncate(output, MAX_FORWARDED)
+                truncate(output, limit)
             )),
             Some(TaskStatus::Failed { error }) => {
                 text.push_str(&format!("FAILED: {error}\n"));
@@ -168,12 +181,12 @@ pub fn repair_request(problem: &str) -> String {
 }
 
 /// Text appended to a task that must be redone.
-pub fn rework_note(verdict: &Verdict, previous: Option<&str>) -> String {
+pub fn rework_note(verdict: &Verdict, previous: Option<&str>, limit: usize) -> String {
     let mut note = format!("The reviewer said: {}", verdict.feedback.trim());
     if let Some(previous) = previous {
         note.push_str(&format!(
             "\n\nYour previous output was:\n<result>\n{}\n</result>",
-            truncate(previous, MAX_FORWARDED)
+            truncate(previous, limit)
         ));
     }
     note

@@ -454,3 +454,68 @@ fn the_standing_section_has_a_size_cap() {
 fn no_mods_adds_nothing() {
     assert_eq!(prompts::standing(&[]), "");
 }
+
+// --- results are sized to the window of whoever reads them -------------------
+
+/// Opus plans `TWO_STEPS` and approves; the coder (deepseek) returns 20k
+/// characters, which the QA tester (openai) and the reviewer both receive.
+async fn run_with_a_big_result(config: Config) -> (Arc<FakeProvider>, Arc<FakeProvider>) {
+    let dir = tempfile::tempdir().unwrap();
+    let anthropic = FakeProvider::new(ProviderId::Anthropic)
+        .replying(&[TWO_STEPS, APPROVED])
+        .shared();
+    let big = "x".repeat(20_000);
+    let deepseek = FakeProvider::new(ProviderId::Deepseek)
+        .replying(&[&big])
+        .shared();
+    let openai = FakeProvider::new(ProviderId::Openai).shared();
+    let providers: Vec<Arc<dyn Provider>> = vec![anthropic.clone(), deepseek, openai.clone()];
+    let runtime = RuntimeManager::with_providers(config, dir.path().join("config.toml"), providers);
+
+    Orchestrator::new(runtime)
+        .run("ship feature X", None)
+        .await
+        .unwrap();
+    (anthropic, openai)
+}
+
+#[tokio::test]
+async fn a_big_window_forwards_results_up_to_the_usual_ceiling() {
+    let (anthropic, openai) = run_with_a_big_result(Config::default()).await;
+
+    let to_the_tester = last_user_message(&openai);
+    assert!(
+        to_the_tester.chars().count() > 5_900,
+        "{}",
+        to_the_tester.len()
+    );
+    assert!(to_the_tester.chars().count() < 6_300);
+    // The reviewer got both results at the same ceiling.
+    assert!(last_user_message(&anthropic).chars().count() > 11_000);
+}
+
+#[tokio::test]
+async fn a_small_window_clips_what_the_worker_and_the_reviewer_receive() {
+    let mut config = Config::default();
+    config.context.windows.insert("gpt-4o".into(), 4_000);
+    config
+        .context
+        .windows
+        .insert("claude-opus-5-5".into(), 4_000);
+
+    let (anthropic, openai) = run_with_a_big_result(config).await;
+
+    let to_the_tester = last_user_message(&openai);
+    assert!(
+        to_the_tester.chars().count() < 4_300,
+        "{}",
+        to_the_tester.len()
+    );
+    assert!(to_the_tester.contains('…'), "the cut is visible");
+    let to_the_reviewer = last_user_message(&anthropic);
+    assert!(
+        to_the_reviewer.chars().count() < 6_000,
+        "{}",
+        to_the_reviewer.len()
+    );
+}

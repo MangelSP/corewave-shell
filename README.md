@@ -181,8 +181,20 @@ Things worth knowing:
   are kept). Prefer "read it from an environment variable" when you can: then
   nothing secret is stored.
 - **Conversation memory.** Every goal runs on its own; the shell sends the
-  earlier goals and answers along as context, capped at about 4,000 tokens.
-  `/context` shows how much, `/compact` has Opus condense it, `/clear` drops it.
+  earlier goals and answers along as context. `/context` shows how much,
+  `/compact` has Opus condense it, `/clear` drops it.
+- **Context budget per model.** What a prompt carries depends on the window of
+  the model that reads it. The history sent with a goal is at most
+  `context.max_history_tokens` (4,000 by default, so a long session does not
+  cost more and more), and a model with a small window gets less: whatever fits
+  after the reply reserve and the system prompt, and never more than
+  `context.history_percent` of the window. The results forwarded between tasks
+  are sized the same way for whoever reads them (a local Ollama model gets short
+  ones). A window can only lower these numbers, never raise them. The built-in
+  windows are conservative lower bounds, not a catalog: `/context` says whether
+  the figure is yours, built in, or unknown (a cautious 32,000 is used then);
+  correct it under `[context.windows]`. Token counts are estimates (about four
+  characters each).
 - **`/config edit`.** `Ctrl+S` validates the whole file first. Invalid text is
   never written: the error is shown and the cursor jumps to the problem.
   `Ctrl+U` / `Ctrl+R` undo and redo. If your config is already broken when you

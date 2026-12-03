@@ -267,11 +267,42 @@ pub struct McpConfig {
     pub servers: BTreeMap<String, McpServerConfig>,
 }
 
+/// How much conversation history and how much of each result a prompt
+/// carries. The model's context window can only lower these; see
+/// `runtime::context`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ContextConfig {
+    /// Tokens kept free for the model's reply when sizing a prompt.
+    pub reserve_output_tokens: u32,
+    /// Most tokens of earlier conversation sent with a goal, however large
+    /// the window is. This is what keeps a long session from costing more
+    /// and more.
+    pub max_history_tokens: u32,
+    /// Most of the window (in percent) the history may take.
+    pub history_percent: u8,
+    /// Context window in tokens per model, for models `cwsh` does not know,
+    /// or to correct a built-in figure. Keys are `model` or `provider/model`.
+    pub windows: BTreeMap<String, u64>,
+}
+
+impl Default for ContextConfig {
+    fn default() -> Self {
+        Self {
+            reserve_output_tokens: 4_096,
+            max_history_tokens: 4_000,
+            history_percent: 25,
+            windows: BTreeMap::new(),
+        }
+    }
+}
+
 /// The full, merged configuration.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Config {
     pub orchestrator: OrchestratorConfig,
+    pub context: ContextConfig,
     pub providers: BTreeMap<ProviderId, ProviderConfig>,
     pub roles: BTreeMap<Role, RoleAssignment>,
     pub skills: SkillsConfig,
@@ -283,6 +314,7 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             orchestrator: OrchestratorConfig::default(),
+            context: ContextConfig::default(),
             providers: default_providers(),
             roles: default_roles(),
             skills: SkillsConfig::default(),
@@ -403,6 +435,18 @@ impl Config {
                  use anthropic, claude_code, openai, gemini or deepseek",
                 self.orchestrator.provider
             ));
+        }
+
+        if !(1..=100).contains(&self.context.history_percent) {
+            problems.push("context.history_percent must be between 1 and 100".to_owned());
+        }
+        if self.context.max_history_tokens == 0 {
+            problems.push("context.max_history_tokens must be at least 1".to_owned());
+        }
+        for (model, tokens) in &self.context.windows {
+            if *tokens == 0 {
+                problems.push(format!("context.windows.\"{model}\" must be at least 1"));
+            }
         }
 
         for (id, provider) in &self.providers {

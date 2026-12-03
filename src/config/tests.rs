@@ -512,3 +512,57 @@ fn set_mod_enabled_works_on_a_file_without_a_mods_section() {
             .starts_with("# mine")
     );
 }
+
+#[test]
+fn a_config_without_a_context_section_gets_the_defaults() {
+    let config = parse_config("[orchestrator]\nmodel = \"claude-opus-5-5\"\n", None).unwrap();
+    assert_eq!(config.context, ContextConfig::default());
+    assert_eq!(config.context.max_history_tokens, 4_000);
+}
+
+#[test]
+fn context_settings_are_read_and_windows_are_per_model() {
+    let config = parse_config(
+        r#"
+        [context]
+        max_history_tokens = 9000
+        history_percent = 10
+        [context.windows]
+        "deepseek-chat" = 64000
+        "openai/gpt-4o" = 128000
+        "#,
+        None,
+    )
+    .unwrap();
+
+    assert_eq!(config.context.max_history_tokens, 9_000);
+    assert_eq!(config.context.history_percent, 10);
+    assert_eq!(config.context.windows["openai/gpt-4o"], 128_000);
+}
+
+#[test]
+fn nonsense_context_settings_are_all_reported() {
+    let err = parse_config(
+        r#"
+        [context]
+        history_percent = 0
+        max_history_tokens = 0
+        [context.windows]
+        "bad-model" = 0
+        "#,
+        None,
+    )
+    .unwrap_err()
+    .to_string();
+
+    assert!(err.contains("history_percent"), "{err}");
+    assert!(err.contains("max_history_tokens"), "{err}");
+    assert!(err.contains("bad-model"), "{err}");
+    assert!(
+        parse_config("[context]\nhistory_percent = 101\n", None)
+            .unwrap_err()
+            .to_string()
+            .contains("history_percent")
+    );
+    assert!(parse_config("[context]\ntypo = 1\n", None).is_err());
+}

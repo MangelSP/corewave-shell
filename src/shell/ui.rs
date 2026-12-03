@@ -428,8 +428,9 @@ fn draw_status(frame: &mut Frame, app: &App, area: Rect) {
 
     if matches!(app.mode, Mode::Chat) && !app.conversation.is_empty() {
         let right = format!(
-            "context ~{} tokens ",
-            approx_tokens(app.conversation.context_chars())
+            "context ~{} / {} tokens ",
+            app.context_tokens(),
+            approx_tokens(app.history_budget_chars(""))
         );
         frame.render_widget(
             Paragraph::new(Span::styled(right, DIM)).alignment(Alignment::Right),

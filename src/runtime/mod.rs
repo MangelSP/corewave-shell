@@ -13,6 +13,7 @@
 //! Lock order is always workspace mutex, then semaphore. A request that waits
 //! for a directory therefore never holds a concurrency slot.
 
+pub mod context;
 mod locks;
 mod usage;
 

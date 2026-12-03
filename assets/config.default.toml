@@ -22,6 +22,24 @@ model = "claude-opus-5-5"
 # default.
 allow_fallback = false
 
+# --- Context -----------------------------------------------------------------
+# What a prompt carries. A model's context window can only lower these numbers,
+# never raise them, so a small local model is protected and a big one does not
+# cost more. Token counts are estimates (about 4 characters each).
+[context]
+# Kept free for the reply when sizing a prompt.
+reserve_output_tokens = 4096
+# Most earlier conversation sent with each goal, however large the window is.
+max_history_tokens = 4000
+# Most of a model's window (in percent) that history may take.
+history_percent = 25
+
+# Window in tokens for models cwsh does not know, or to correct a built-in
+# figure (those are conservative lower bounds). Keys are "model" or
+# "provider/model". /context shows where each figure comes from.
+[context.windows]
+# "deepseek-chat" = 64000
+
 # --- Providers ---------------------------------------------------------------
 
 [providers.anthropic]

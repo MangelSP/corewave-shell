@@ -29,6 +29,7 @@ pub use plan::{Plan, Task, Verdict};
 use crate::config::{Role, RoleAssignment};
 use crate::mods::Mod;
 use crate::providers::{CompletionRequest, Message};
+use crate::runtime::context;
 use crate::runtime::{RuntimeError, RuntimeManager};
 
 /// How many times the reviewer may send work back. Each round spends quota.
@@ -120,6 +121,21 @@ impl Orchestrator {
         self
     }
 
+    /// How many characters of each result to forward to `who`: what its
+    /// context window can hold after `fixed_chars` of prompt, shared among
+    /// `parts` results, and never more than [`prompts::MAX_FORWARDED`].
+    async fn forward_limit(&self, who: &RoleAssignment, fixed_chars: usize, parts: usize) -> usize {
+        let config = self.runtime.config().await;
+        let window = context::window(who.provider, &who.model, &config.context);
+        context::part_chars(
+            &window,
+            &config.context,
+            fixed_chars,
+            parts,
+            prompts::MAX_FORWARDED,
+        )
+    }
+
     fn emit(&self, event: Event) {
         if let Some(events) = &self.events {
             // A closed receiver just means nobody is watching.
@@ -174,11 +190,22 @@ impl Orchestrator {
         let mut revisions = 0;
         let verdict = loop {
             self.emit(Event::Validating);
+            let review_limit = {
+                let fixed = goal.len()
+                    + plan.summary.len()
+                    + plan
+                        .tasks
+                        .iter()
+                        .map(|t| t.instruction.len())
+                        .sum::<usize>();
+                self.forward_limit(&self.runtime.orchestrator().await, fixed, plan.tasks.len())
+                    .await
+            };
             let verdict: Verdict = self
                 .ask_json(
                     "review",
                     &reviewer,
-                    prompts::review_request(goal, &plan, &finished),
+                    prompts::review_request(goal, &plan, &finished, review_limit),
                     REVIEW_MAX_TOKENS,
                     |_| Ok(()),
                 )
@@ -195,16 +222,22 @@ impl Orchestrator {
             revisions += 1;
             self.emit(Event::Revising { tasks: redo.len() });
 
-            let rework: BTreeMap<String, String> = redo
-                .iter()
-                .map(|id| {
-                    let previous = match finished.get(id).map(|outcome| &outcome.status) {
-                        Some(TaskStatus::Done { output }) => Some(output.as_str()),
-                        _ => None,
-                    };
-                    (id.clone(), prompts::rework_note(&verdict, previous))
-                })
-                .collect();
+            let assignments = self.runtime.assignments().await;
+            let mut rework: BTreeMap<String, String> = BTreeMap::new();
+            for id in &redo {
+                let previous = match finished.get(id).map(|outcome| &outcome.status) {
+                    Some(TaskStatus::Done { output }) => Some(output.as_str()),
+                    _ => None,
+                };
+                let limit = match plan.tasks.iter().find(|task| &task.id == id) {
+                    Some(task) => {
+                        self.forward_limit(&assignments[&task.role], task.instruction.len(), 2)
+                            .await
+                    }
+                    None => prompts::MAX_FORWARDED,
+                };
+                rework.insert(id.clone(), prompts::rework_note(&verdict, previous, limit));
+            }
             finished = self
                 .execute(&plan, finished, redo, &rework, workspace.as_ref())
                 .await;
@@ -333,13 +366,21 @@ impl Orchestrator {
                     .iter()
                     .filter(|item| item.applies_to(task.role))
                     .collect();
+                let rework_note = rework.get(&task.id).cloned();
+                let limit = {
+                    let who = self.runtime.assignments().await[&task.role].clone();
+                    let fixed =
+                        task.instruction.len() + rework_note.as_ref().map_or(0, String::len);
+                    self.forward_limit(&who, fixed, upstream.len()).await
+                };
                 running.spawn(run_task(
                     self.runtime.clone(),
                     task.clone(),
                     prompts::worker_system(task.role, &for_role),
                     upstream,
-                    rework.get(&task.id).cloned(),
+                    rework_note,
                     workspace.cloned(),
+                    limit,
                 ));
             }
 
@@ -374,10 +415,11 @@ async fn run_task(
     upstream: Vec<(String, String)>,
     rework: Option<String>,
     workspace: Option<PathBuf>,
+    limit: usize,
 ) -> TaskOutcome {
     let request = CompletionRequest::new(
         "",
-        prompts::task_prompt(&task, &upstream, rework.as_deref()),
+        prompts::task_prompt(&task, &upstream, rework.as_deref(), limit),
     )
     .with_system(system)
     .with_workspace(workspace);
